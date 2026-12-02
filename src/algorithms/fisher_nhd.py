@@ -670,24 +670,24 @@ class FisherNHD:
         if implementation == "materialized":
             D = self._weighted_score_matrix(agent_trajs)
 
-            # HARDCODE
-            d_path = os.getenv("D_PATH")
-            g_path = os.getenv("G_PATH")
+            # # HARDCODE
+            # d_path = os.getenv("D_PATH")
+            # g_path = os.getenv("G_PATH")
 
-            if d_path is not None:
-                path = Path(d_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(D.detach().cpu(), path)
-                print(f"Saved D matrix to {path}")
+            # if d_path is not None:
+            #     path = Path(d_path)
+            #     path.parent.mkdir(parents=True, exist_ok=True)
+            #     torch.save(D.detach().cpu(), path)
+            #     print(f"Saved D matrix to {path}")
 
-            if g_path is not None:
-                path = Path(g_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(d_outer_d_policy.detach().cpu(), path)
-                print(f"Saved g vector to {path}")
+            # if g_path is not None:
+            #     path = Path(g_path)
+            #     path.parent.mkdir(parents=True, exist_ok=True)
+            #     torch.save(d_outer_d_policy.detach().cpu(), path)
+            #     print(f"Saved g vector to {path}")
 
-            if d_path is not None or g_path is not None:
-                raise SystemExit(0)
+            # if d_path is not None or g_path is not None:
+            #     raise SystemExit(0)
 
             try:
                 with RAM() as ram:
@@ -799,7 +799,7 @@ class FisherNHD:
             T = log_probs.numel()
             weights = discount_weights(T, self.gamma, self.device, log_probs.dtype)
 
-            per_step_loss = weights * (self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards
+            per_step_loss = weights * ((self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards)
             tail_losses = torch.flip(torch.cumsum(torch.flip(per_step_loss, dims=[0]), dim=0), dims=[0]).detach()
 
             score_term = torch.autograd.grad(

@@ -229,3 +229,10 @@ reports/*
 !reports/.gitkeep
 
 checkpoints/
+
+config/*/test/
+sbatch/*/test/
+
+mlflow.db
+
+raw*

@@ -48,10 +48,7 @@ def train_policy(
     eval_env = env_builders.build_env(env_cfg=env_cfg, seed=eval_env_seed)
 
     try:
-        reward = env_builders.build_reward(
-            env=train_env,
-            reward_cfg=config["reward"],
-        )
+        reward = env_builders.build_reward(env=train_env, reward_cfg=config["reward"])
         reward.load_state_dict(checkpoint["reward_state_dict"])
         reward.eval()
 
@@ -167,36 +164,13 @@ def train_policy(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Train a fresh policy against a learned reward from an IRL checkpoint.",
-    )
+    parser = argparse.ArgumentParser(description="Train a fresh policy against a learned reward from an IRL checkpoint.")
 
-    parser.add_argument(
-        "--env",
-        choices=sorted(SUPPORTED_ENVS),
-        required=True,
-        help="Environment name.",
-    )
-    parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to the final-policy training config.",
-    )
-    parser.add_argument(
-        "--checkpoint",
-        required=True,
-        help="Path to the IRL checkpoint.",
-    )
-    parser.add_argument(
-        "--run-name",
-        default=None,
-        help="MLflow run name. Defaults to <env>_<method>_<agent>.",
-    )
-    parser.add_argument(
-        "--log-dir",
-        default="logs",
-        help="Directory where a timestamped training log will be saved.",
-    )
+    parser.add_argument("--env", choices=sorted(SUPPORTED_ENVS), required=True, help="Environment name.")
+    parser.add_argument("--config", required=True, help="Path to the final-policy training config.")
+    parser.add_argument("--checkpoint", required=True, help="Path to the IRL checkpoint.")
+    parser.add_argument("--run-name", default=None, help="MLflow run name. Defaults to <env>_<method>_<agent>.")
+    parser.add_argument("--log-dir", default="logs", help="Directory where a timestamped training log will be saved.")
 
     return parser.parse_args()
 

@@ -17,6 +17,9 @@ conda activate nhd_env
 export GIT_PYTHON_REFRESH=quiet
 export SAC_RESET_MODE=nothing
 
+export OMP_NUM_THREADS=8
+export MKL_NUM_THREADS=8
+
 NAME="ml_irl"
 
 CONFIG="config/hopper/end_to_end/${NAME}.yaml"

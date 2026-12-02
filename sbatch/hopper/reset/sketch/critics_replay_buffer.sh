@@ -4,7 +4,7 @@
 #SBATCH --constraint="type_d"
 #SBATCH --gpus=0
 #SBATCH --cpus-per-task=8
-#SBATCH --time=0-72:00
+#SBATCH --time=2-00:00
 #SBATCH --mail-user=nvsevriukov@edu.hse.ru
 #SBATCH --mail-type=END,FAIL
 
@@ -15,13 +15,35 @@ module load Python
 conda activate nhd_env
 
 export GIT_PYTHON_REFRESH=quiet
-export SAC_RESET_MODE=critics_replay_buffer
+export RESET_MODE=critics_replay_buffer
 
-python -m src.irl.train \
+CONFIG="config/hopper/reset/sketch.yaml"
+CHECKPOINT="checkpoints/hopper/reset/sketch/critics_replay_buffer.pt"
+RUN_PREFIX="reset/sketch/critics_replay_buffer"
+LOG_PREFIX="logs/hopper/reset/sketch/critics_replay_buffer"
+REPORT_DIR="reports/metrics/hopper/reset/sketch/critics_replay_buffer"
+
+# 1. IRL outer training: 24 hours
+timeout --signal=SIGINT 24h python -m src.irl.train \
     --env hopper \
     --method fisher \
-    --config config/hopper/reset/sketch.yaml \
-    --checkpoint checkpoints/hopper/reset/sketch/critics_replay_buffer.pt \
-    --run-name reset/sketch/critics_replay_buffer/irl_training \
-    --log-dir logs/hopper/reset/sketch/critics_replay_buffer/irl_training \
-    --n-jobs -1
+    --config "$CONFIG" \
+    --checkpoint "$CHECKPOINT" \
+    --run-name "$RUN_PREFIX/irl_training" \
+    --log-dir "$LOG_PREFIX/irl_training" \
+    || [ $? -eq 124 ]
+
+# 2. Final policy training on the learned reward
+python -m src.irl.policy_final_training \
+    --env hopper \
+    --config "$CONFIG" \
+    --checkpoint "$CHECKPOINT" \
+    --run-name "$RUN_PREFIX/final_policy_training" \
+    --log-dir "$LOG_PREFIX/final_policy_training"
+
+# 3. Final evaluation
+python -m src.evaluation.evaluate \
+    --env hopper \
+    --config "$CONFIG" \
+    --checkpoint "$CHECKPOINT" \
+    --report-dir "$REPORT_DIR"

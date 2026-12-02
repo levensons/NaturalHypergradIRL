@@ -20,52 +20,66 @@ export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
 export GIT_PYTHON_REFRESH=quiet
-export SAC_RESET_MODE=policy_critics
 
+CHECKPOINT_DIR="checkpoints/hopper/svd_vs_qr"
+CONFIG_DIR="config/hopper/svd_vs_qr"
+CHECKPOINT="${CHECKPOINT_DIR}/init.pt"
+D_PATH="${CHECKPOINT_DIR}/D.pt"
+G_PATH="${CHECKPOINT_DIR}/g.pt"
+
+# Check input files
+for FILE in "$CHECKPOINT" "$D_PATH" "$G_PATH"; do
+    if [ ! -f "$FILE" ]; then
+        echo "ERROR: File not found: $FILE"
+        exit 1
+    fi
+done
+
+run_benchmark() {
+    NAME="$1"
+
+    CONFIG="${CONFIG_DIR}/${NAME}.yaml"
+    LOG_DIR="logs/hopper/svd_vs_qr/${NAME}"
+    SOLUTION="${CHECKPOINT_DIR}/solutions/${NAME}.pt"
+
+    if [ ! -f "$CONFIG" ]; then
+        echo "ERROR: Config not found: $CONFIG"
+        exit 1
+    fi
+
+    mkdir -p "$LOG_DIR" "$(dirname "$SOLUTION")"
+
+    echo "=================================="
+    echo "Starting benchmark: $NAME"
+    echo "Config: $CONFIG"
+    echo "=================================="
+
+    python -u -m src.irl.benchmark_fisher_solve \
+        --env hopper \
+        --config "$CONFIG" \
+        --checkpoint "$CHECKPOINT" \
+        --D "$D_PATH" \
+        --g "$G_PATH" \
+        --run-name "svd_vs_qr/${NAME}" \
+        --log-dir "$LOG_DIR" \
+        --solution "$SOLUTION"
+
+    echo "Completed benchmark: $NAME"
+    echo "=================================="
+}
+
+# SVD and QR-SVD
 for SIZE in 1 2 4 8 16 32 64 128 256 512; do
     for VARIANT in svd qr; do
-
-        NAME="${SIZE}_${VARIANT}"
-
-        CONFIG="config/hopper/svd_vs_qr/${NAME}.yaml"
-        CHECKPOINT="checkpoints/hopper/svd_vs_qr/${NAME}.pt"
-        RUN_PREFIX="svd_vs_qr/${NAME}"
-        LOG_PREFIX="logs/hopper/svd_vs_qr/${NAME}"
-
-        echo "=================================="
-        echo "Starting configuration: $NAME"
-        echo "=================================="
-
-        python -m src.irl.train \
-            --env hopper \
-            --method fisher \
-            --config "$CONFIG" \
-            --checkpoint "$CHECKPOINT" \
-            --run-name "$RUN_PREFIX/irl_training" \
-            --log-dir "$LOG_PREFIX/irl_training"
-
+        run_benchmark "${SIZE}_${VARIANT}"
     done
 done
 
+# Explicit and CG
 for METHOD in explicit cg; do
-
-    NAME="$METHOD"
-
-    CONFIG="config/hopper/svd_vs_qr/${NAME}.yaml"
-    CHECKPOINT="checkpoints/hopper/svd_vs_qr/${NAME}.pt"
-    RUN_PREFIX="svd_vs_qr/${NAME}"
-    LOG_PREFIX="logs/hopper/svd_vs_qr/${NAME}"
-
-    echo "=================================="
-    echo "Starting configuration: $NAME"
-    echo "=================================="
-
-    python -m src.irl.train \
-        --env hopper \
-        --method fisher \
-        --config "$CONFIG" \
-        --checkpoint "$CHECKPOINT" \
-        --run-name "$RUN_PREFIX/irl_training" \
-        --log-dir "$LOG_PREFIX/irl_training"
-
+    run_benchmark "$METHOD"
 done
+
+echo "=================================="
+echo "All 22 benchmarks completed successfully"
+echo "=================================="
