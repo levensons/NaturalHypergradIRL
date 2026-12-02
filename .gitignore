@@ -227,3 +227,5 @@ logs/*
 !logs/.gitkeep
 reports/*
 !reports/.gitkeep
+
+checkpoints/
