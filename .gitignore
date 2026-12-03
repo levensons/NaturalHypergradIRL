@@ -232,6 +232,8 @@ checkpoints/
 
 config/*/test/
 sbatch/*/test/
+/config/**/test/
+/sbatch/**/test/
 
 mlflow.db
 
