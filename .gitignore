@@ -227,3 +227,14 @@ logs/*
 !logs/.gitkeep
 reports/*
 !reports/.gitkeep
+
+checkpoints/
+
+config/*/test/
+sbatch/*/test/
+/config/**/test/
+/sbatch/**/test/
+
+mlflow.db
+
+raw*

@@ -1,15 +1,3 @@
-"""
-Policy final training.
-
-Usage:
-    python -m src.irl.policy_final_training \
-        --env lqr \
-        --config config/lqr_final_fisher.yaml \
-        --checkpoint checkpoints/lqr/fisher.pt \
-        --run-name final_fisher \
-        --log-dir logs/lqr/exp1/final_policy_training
-"""
-
 import argparse
 from pathlib import Path
 from datetime import datetime
@@ -60,10 +48,7 @@ def train_policy(
     eval_env = env_builders.build_env(env_cfg=env_cfg, seed=eval_env_seed)
 
     try:
-        reward = env_builders.build_reward(
-            env=train_env,
-            reward_cfg=config["reward"],
-        )
+        reward = env_builders.build_reward(env=train_env, reward_cfg=config["reward"])
         reward.load_state_dict(checkpoint["reward_state_dict"])
         reward.eval()
 
@@ -179,36 +164,13 @@ def train_policy(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Train a fresh policy against a learned reward from an IRL checkpoint.",
-    )
+    parser = argparse.ArgumentParser(description="Train a fresh policy against a learned reward from an IRL checkpoint.")
 
-    parser.add_argument(
-        "--env",
-        choices=sorted(SUPPORTED_ENVS),
-        required=True,
-        help="Environment name.",
-    )
-    parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to the final-policy training config.",
-    )
-    parser.add_argument(
-        "--checkpoint",
-        required=True,
-        help="Path to the IRL checkpoint.",
-    )
-    parser.add_argument(
-        "--run-name",
-        default=None,
-        help="MLflow run name. Defaults to <env>_<method>_<agent>.",
-    )
-    parser.add_argument(
-        "--log-dir",
-        default="logs",
-        help="Directory where a timestamped training log will be saved.",
-    )
+    parser.add_argument("--env", choices=sorted(SUPPORTED_ENVS), required=True, help="Environment name.")
+    parser.add_argument("--config", required=True, help="Path to the final-policy training config.")
+    parser.add_argument("--checkpoint", required=True, help="Path to the IRL checkpoint.")
+    parser.add_argument("--run-name", default=None, help="MLflow run name. Defaults to <env>_<method>_<agent>.")
+    parser.add_argument("--log-dir", default="logs", help="Directory where a timestamped training log will be saved.")
 
     return parser.parse_args()
 
@@ -237,13 +199,8 @@ def main() -> None:
 
     log_dir = Path(args.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
-
     log_path = log_dir / f"{timestamp}.log"
-
-    logger = get_logger(
-        f"policy_final_training_{env_name}",
-        log_path=log_path,
-    )
+    logger = get_logger(f"policy_final_training_{env_name}", log_path=log_path)
 
     env_builders = import_env_builders(env_name)
 
