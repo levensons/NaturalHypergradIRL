@@ -18,13 +18,7 @@ from src.utils.torch import num_params
 from src.utils.trajectories import collect_trajectories, mean_trajectory_length, mean_trajectory_return
 
 
-def train_fisher(
-    config: dict,
-    env_builders: ModuleType,
-    checkpoint_path: str | Path,
-    log_every: int,
-    logger,
-) -> None:
+def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | Path, log_every: int, logger):
 
     def log_memory_snapshot(tag: str) -> None:
         memory = RAM.current()

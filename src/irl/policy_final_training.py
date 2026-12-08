@@ -15,13 +15,7 @@ from src.utils.seeding import set_random_seed
 from src.utils.trajectories import collect_trajectories, mean_trajectory_length, mean_trajectory_return
 
 
-def train_policy(
-    config: dict,
-    checkpoint: dict,
-    checkpoint_path: str | Path,
-    env_builders,
-    logger,
-) -> Path:
+def train_policy(config: dict, checkpoint: dict, checkpoint_path: str | Path, env_builders, logger) -> Path:
     final_cfg = config["policy_final_training"]
     params = final_cfg["params"]
     env_cfg = config["env"]
