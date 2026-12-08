@@ -68,6 +68,7 @@ def train_policy(
             agent_cfg=final_cfg,
             gamma=float(final_cfg["gamma"]),
             alpha=float(final_cfg["alpha"]),
+            beta=float(final_cfg.get("beta", 0.0)),
         )
 
         if agent_type == "sac":

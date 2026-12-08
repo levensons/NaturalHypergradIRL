@@ -151,18 +151,19 @@ def train_fisher(
 
                 elif reset_mode == "critics":
                     agent.reset_critics()
+                    agent.reset_optimizers()
 
                 elif reset_mode == "replay_buffer":
                     agent.reset_replay_buffer()
+                    agent.reset_optimizers()
 
                 elif reset_mode == "critics_replay_buffer":
                     agent.reset_critics()
                     agent.reset_replay_buffer()
+                    agent.reset_optimizers()
 
                 else:
                     raise ValueError(f"Unknown SAC_RESET_MODE: {reset_mode}")
-
-                agent.reset_optimizers()
 
         elif agent_type == "reinforce":
             agent.reset_policy()
