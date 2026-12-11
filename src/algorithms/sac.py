@@ -173,21 +173,11 @@ class SAC:
 
         self.global_gradient_update_step = 0
 
-    def reset_optimizers(self):
-        self.policy_optimizer.zero_grad()
-        self.critic_optimizer.zero_grad()
-
-        self.policy_optimizer.state.clear()
-        self.critic_optimizer.state.clear()
-        self.global_gradient_update_step = 0
-
-    def reset_policy(self):
+    def reset_actor(self):
         if not hasattr(self.policy, "reset_parameters"):
             raise TypeError("Policy must implement reset_parameters().")
 
         self.policy.reset_parameters()
-        self.policy_optimizer.zero_grad()
-        self.policy_optimizer.state.clear()
 
     def reset_critics(self):
         self.q1.reset_parameters()
@@ -196,12 +186,20 @@ class SAC:
         self.q1_target.load_state_dict(self.q1.state_dict())
         self.q2_target.load_state_dict(self.q2.state_dict())
 
-        self.critic_optimizer.zero_grad()
-        self.critic_optimizer.state.clear()
-        self.global_gradient_update_step = 0
-
     def reset_replay_buffer(self):
         self.replay_buffer.reset()
+
+    def reset_actor_optimizer(self):
+        self.policy_optimizer.state.clear()
+        self.policy_optimizer.zero_grad()
+
+    def reset_critic_optimizer(self):
+        self.critic_optimizer.state.clear()
+        self.critic_optimizer.zero_grad()
+
+    def reset_optimizers(self):
+        self.reset_actor_optimizer()
+        self.reset_critic_optimizer()
 
     def collect_random_rollout(self, env: Environment, n_steps: int):
         state = env.reset()
