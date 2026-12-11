@@ -22,7 +22,7 @@ def import_env_builders(env_name: str) -> ModuleType:
         raise
 
 
-def build_agent(policy, env, agent_cfg: dict, gamma: float, alpha: float, beta: float):
+def build_agent(policy, env, agent_cfg: dict, gamma: float, alpha: float, beta: float = 0.0):
     agent_type = agent_cfg["type"]
     params = agent_cfg["params"]
 

@@ -53,19 +53,6 @@ class CBSCFD:
 
     @torch.no_grad()
     def extend(self, rows: torch.Tensor):
-        previous_threads = torch.get_num_threads()
-
-        try:
-            if previous_threads != 1:
-                torch.set_num_threads(1)
-            return self._extend(rows)
-
-        finally:
-            if torch.get_num_threads() != previous_threads:
-                torch.set_num_threads(previous_threads)
-
-    @torch.no_grad()
-    def _extend(self, rows: torch.Tensor):
         start_extend = time.perf_counter()
 
         if rows.ndim == 1:

@@ -4,6 +4,93 @@ import time
 import psutil
 
 
+class ResourceMonitor:
+    MIB = 1024**2
+
+    def __init__(self, interval: float = 1e-6):
+        if interval <= 0:
+            raise ValueError(f"interval must be positive, got {interval}")
+
+        self.interval = interval
+        self.process = psutil.Process()
+        self.elapsed: float | None = None
+        self.metrics: dict[str, float] | None = None
+
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._started_at = 0.0
+        self._start_rss = 0
+        self._peak_rss = 0
+
+    def _track_peak(self) -> None:
+        while not self._stop_event.wait(self.interval):
+            rss = self.process.memory_info().rss
+            with self._lock:
+                self._peak_rss = max(self._peak_rss, rss)
+
+    def _read_metrics(self) -> dict[str, float]:
+        rss = self.process.memory_info().rss
+        elapsed = time.perf_counter() - self._started_at
+
+        with self._lock:
+            self._peak_rss = max(self._peak_rss, rss)
+            peak_rss = self._peak_rss
+
+        return {
+            "start_rss_mb": self._start_rss / self.MIB,
+            "peak_rss_mb": peak_rss / self.MIB,
+            "end_rss_mb": rss / self.MIB,
+            "peak_rss_increase_mb": (peak_rss - self._start_rss) / self.MIB,
+            "retained_rss_mb": (rss - self._start_rss) / self.MIB,
+            "released_from_peak_mb": (peak_rss - rss) / self.MIB,
+            "elapsed_seconds": elapsed,
+        }
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("Resource monitor is already running.")
+
+        self.elapsed = None
+        self.metrics = None
+        self._start_rss = self.process.memory_info().rss
+        self._peak_rss = self._start_rss
+        self._stop_event.clear()
+
+        self._thread = threading.Thread(target=self._track_peak, name="resource-monitor", daemon=True)
+        self._thread.start()
+        self._started_at = time.perf_counter()
+
+    def snapshot(self) -> dict[str, float]:
+        if self._thread is None:
+            raise RuntimeError("Resource monitor is not running.")
+
+        return self._read_metrics()
+
+    def stop(self) -> dict[str, float]:
+        if self._thread is None:
+            raise RuntimeError("Resource monitor is not running.")
+
+        self._stop_event.set()
+        self.metrics = self._read_metrics()
+        self._thread.join()
+        self._thread = None
+        self.elapsed = self.metrics["elapsed_seconds"]
+        return self.metrics
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+    @staticmethod
+    def current() -> dict[str, float]:
+        memory = psutil.Process().memory_full_info()
+        return {"rss_mb": memory.rss / ResourceMonitor.MIB, "uss_mb": memory.uss / ResourceMonitor.MIB}
+
+
 class RAM:
     MB = 1024**2
 
