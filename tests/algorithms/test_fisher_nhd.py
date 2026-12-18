@@ -69,6 +69,28 @@ def score_matrix(nhd: FisherNHD, trajectories):
 # FISHER MATRIX
 
 
+@pytest.mark.parametrize("implementation", ["materialized", "streaming"])
+def test_explicit_baseline(nhd, trajectories, monkeypatch, implementation):
+    nhd.use_baseline = True
+    increments = {3: [1., 2., 3.], 2: [2., 1.]}
+    monkeypatch.setattr(nhd, "_jvp_grad_log_pi_a_s",
+                        lambda states, actions, v: torch.tensor(increments[len(states)]))
+    # Prefixes [1, 3, 6] and [2, 3, 3] give corrected weights [-1, 0, 3] and [1, 0].
+    actual = nhd.hypergradient(trajectories, trajectories, implementation)
+    expected = (torch.tensor([-0.5, 1., 0.]) + 3 * nhd.gamma**2 * torch.ones(3)) / 2
+    torch.testing.assert_close(actual, expected)
+
+    nhd.use_baseline = False
+    # Uncentered prefixes are [1, 3, 6] and [2, 3].
+    raw = nhd.hypergradient(trajectories, trajectories, implementation)
+    expected_raw = (
+        torch.tensor([2., 2., 3.])
+        + 3 * nhd.gamma * torch.tensor([1., 0.5, 2.])
+        + 6 * nhd.gamma**2 * torch.ones(3)
+    ) / 2
+    torch.testing.assert_close(raw, expected_raw)
+
+
 def test_explicit_fisher_is_symmetric(nhd: FisherNHD, trajectories):
     fisher = nhd.explicit_fisher(trajectories, verbose=False)
 
