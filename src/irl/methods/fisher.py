@@ -1,5 +1,4 @@
 import copy
-import os
 from pathlib import Path
 from types import ModuleType
 
@@ -18,13 +17,7 @@ from src.utils.torch import num_params
 from src.utils.trajectories import collect_trajectories, mean_trajectory_length, mean_trajectory_return
 
 
-def train_fisher(
-    config: dict,
-    env_builders: ModuleType,
-    checkpoint_path: str | Path,
-    log_every: int,
-    logger,
-) -> None:
+def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | Path, log_every: int, logger):
 
     def log_memory_snapshot(tag: str) -> None:
         memory = RAM.current()
@@ -94,6 +87,7 @@ def train_fisher(
         alpha=float(fisher_cfg["alpha"]),
         beta=float(fisher_cfg["beta"]),
         lr=float(fisher_cfg["lr_reward"]),
+        optimizer=fisher_cfg.get("optimizer", "adam"),
         fisher_reg=float(fisher_cfg["fisher_reg"]),
         max_grad_norm=fisher_cfg["max_grad_norm"],
         scheduler_gamma=float(fisher_cfg["scheduler_gamma"]),
@@ -104,6 +98,7 @@ def train_fisher(
         sketch_size=None if fisher_cfg.get("sketch_size") is None else int(fisher_cfg["sketch_size"]),
         sketch_decomposition=None if fisher_cfg.get("sketch_decomposition") is None else str(fisher_cfg.get("sketch_decomposition")),
         fisher_batch_size=int(fisher_cfg["fisher_batch_size"]),
+        use_baseline=fisher_cfg["use_baseline"],
     )
 
     log_memory_snapshot("after FisherNHD")
@@ -141,28 +136,32 @@ def train_fisher(
         train_env.custom_reward_fn = current_reward_fn
 
         if agent_type == "sac":
-            agent.replay_buffer.recalc_rewards(current_reward_fn)
-
-            reset_mode = os.getenv("RESET_MODE", "default")
+            reset_cfg = inner_cfg["reset"]
 
             if outer_step > 0:
-                if reset_mode == "default":
-                    pass
+                reset_actor = reset_cfg["actor"]
+                reset_critics = reset_cfg["critics"]
+                reset_buffer = reset_cfg["replay_buffer"]
+                reset_actor_optimizer = reset_cfg["actor_optimizer"]
+                reset_critic_optimizer = reset_cfg["critic_optimizer"]
 
-                elif reset_mode == "critics":
+                if reset_actor:
+                    agent.reset_actor()
+
+                if reset_critics:
                     agent.reset_critics()
 
-                elif reset_mode == "replay_buffer":
+                if reset_buffer:
                     agent.reset_replay_buffer()
 
-                elif reset_mode == "critics_replay_buffer":
-                    agent.reset_critics()
-                    agent.reset_replay_buffer()
+                if reset_actor or reset_actor_optimizer:
+                    agent.reset_actor_optimizer()
 
-                else:
-                    raise ValueError(f"Unknown SAC_RESET_MODE: {reset_mode}")
+                if reset_critics or reset_critic_optimizer:
+                    agent.reset_critic_optimizer()
 
-                agent.reset_optimizers()
+            if outer_step == 0 or not reset_cfg["replay_buffer"]:
+                agent.replay_buffer.recalc_rewards(current_reward_fn)
 
         elif agent_type == "reinforce":
             agent.reset_policy()

@@ -10,7 +10,7 @@ reward:
   clamp_magnitude: 10
 
 policy:
-  hidden_dim: 64
+  hidden_dim: 256
   n_hidden_layers: 2
   log_std_min: -20
   log_std_max: 2
@@ -18,17 +18,19 @@ policy:
 fisher:
   random_seed: 42
   env_seed: 42
-  
-  n_outer_steps: 50
-  n_inner_steps: 100000
 
-  n_agent_trajs: 1000
+  n_outer_steps: 999999999
+  n_inner_steps: 5000
 
-  alpha: 0.2
+  n_agent_trajs: 100
+
+  alpha: 0.1
+  beta: 0.0
   gamma: 0.99
 
   fisher_reg: 1e0
   fisher_batch_size: 256
+  implementation: streaming
 
   mode: explicit
 
@@ -44,6 +46,13 @@ fisher:
 
     validate_every: 10000
     n_agent_eval_trajs: 10
+
+    reset:
+      actor: false
+      critics: false
+      replay_buffer: false
+      actor_optimizer: false
+      critic_optimizer: false
 
     params:
       gradient_update_steps: 1
@@ -72,10 +81,11 @@ policy_final_training:
     train_env_seed: 123
     eval_env_seed: 124
 
-    validate_every: 1000
-    n_agent_eval_trajs: 10
+    validate_every: 100000
+    n_agent_eval_trajs: 100
 
     alpha: 0.1
+    beta: 0.0
     gamma: 0.99
 
     params:

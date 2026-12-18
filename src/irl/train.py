@@ -23,44 +23,13 @@ TRAINERS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified IRL training.")
 
-    parser.add_argument(
-        "--env",
-        choices=sorted(SUPPORTED_ENVS),
-        required=True,
-        help="Environment name.",
-    )
-    parser.add_argument(
-        "--method",
-        choices=sorted(SUPPORTED_METHODS),
-        required=True,
-        help="IRL method.",
-    )
-    parser.add_argument(
-        "--config",
-        required=True,
-        help="Path to the experiment config.",
-    )
-    parser.add_argument(
-        "--checkpoint",
-        required=True,
-        help="Path where the best checkpoint will be saved.",
-    )
-    parser.add_argument(
-        "--run-name",
-        default=None,
-        help="MLflow run name. Defaults to the config filename.",
-    )
-    parser.add_argument(
-        "--log-dir",
-        default="logs",
-        help="Directory where a timestamped training log will be saved.",
-    )
-    parser.add_argument(
-        "--log-every",
-        type=int,
-        default=1,
-        help="Log outer-loop metrics every N steps.",
-    )
+    parser.add_argument("--env", choices=sorted(SUPPORTED_ENVS), required=True, help="Environment name.")
+    parser.add_argument("--method", choices=sorted(SUPPORTED_METHODS), required=True, help="IRL method.")
+    parser.add_argument("--config", required=True, help="Path to the experiment config.")
+    parser.add_argument("--checkpoint", required=True, help="Path where the best checkpoint will be saved.")
+    parser.add_argument("--run-name", default=None, help="MLflow run name. Defaults to the config filename.")
+    parser.add_argument("--log-dir", default="logs", help="Directory where a timestamped training log will be saved.")
+    parser.add_argument("--log-every", type=int, default=1, help="Log outer-loop metrics every N steps.")
 
     args = parser.parse_args()
 
@@ -81,10 +50,7 @@ def main() -> None:
     env_name = config["env"]["name"]
 
     if env_name != args.env:
-        raise ValueError(
-            f"Environment mismatch: --env={args.env}, "
-            f"but config contains env.name={env_name}."
-        )
+        raise ValueError(f"Environment mismatch: --env={args.env}, but config contains env.name={env_name}.")
 
     if args.method not in config:
         raise ValueError(f"Config does not contain section `{args.method}`.")
