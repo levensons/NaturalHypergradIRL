@@ -13,6 +13,14 @@ from src.utils.torch import flat_grad, num_params, assign_flat_gradients, to_dev
 from src.utils.trajectories import discount_weights
 
 
+OPTIMIZERS = {
+    "adam": torch.optim.Adam,
+    "sgd": torch.optim.SGD,
+    "adamw": torch.optim.AdamW,
+    "rmsprop": torch.optim.RMSprop,
+}
+
+
 class FisherNHD:
     def __init__(
         self,
@@ -32,6 +40,8 @@ class FisherNHD:
         sketch_size: int | None = None,
         sketch_decomposition: Literal["svd", "qr_svd"] = "svd",
         fisher_batch_size: int = 256,
+        use_baseline: bool = False,
+        optimizer: str = "sgd",
     ):
 
         if mode not in {"explicit", "cg", "sketch"}:
@@ -68,6 +78,9 @@ class FisherNHD:
 
         if implementation not in {"streaming", "materialized"}:
             raise ValueError(f"Unknown Fisher implementation: {implementation}. Expected one of {'streaming', 'materialized'}.")
+
+        if not isinstance(optimizer, str) or optimizer.lower() not in OPTIMIZERS:
+            raise ValueError(f"Unknown reward optimizer {optimizer!r}. Expected one of {list(OPTIMIZERS)}.")
         
         self.reward = reward
         self.policy = policy
@@ -84,8 +97,9 @@ class FisherNHD:
         self.sketch_size = sketch_size
         self.sketch_decomposition = sketch_decomposition
         self.fisher_batch_size = fisher_batch_size
+        self.use_baseline = use_baseline
 
-        self.optimizer = torch.optim.SGD(self.reward.parameters(), lr=lr)
+        self.optimizer = OPTIMIZERS[optimizer.lower()](self.reward.parameters(), lr=lr)
         self.scheduler = torch.optim.lr_scheduler.ExponentialLR(self.optimizer, scheduler_gamma)
 
         self.raw_grad_norm = 0.0
@@ -433,7 +447,22 @@ class FisherNHD:
 
         return F
 
-    def d_inner_d_cross_vec_product(self, trajs, v: torch.Tensor, verbose: bool = True) -> torch.Tensor:
+    def _centered_prefixes(self, trajs, v: torch.Tensor) -> torch.Tensor:
+        n = len(trajs)
+        if n < 2:
+            raise ValueError("The baseline requires at least two agent trajectories.")
+
+        increments = []
+        for traj in trajs:
+            states = to_device(traj["states"], self.device)
+            actions = to_device(traj["actions"], self.device)
+            increments.append(self._jvp_grad_log_pi_a_s(states, actions, v))
+        
+        prefixes = torch.nn.utils.rnn.pad_sequence(increments, batch_first=True).cumsum(dim=1)
+        prefixes = n / (n - 1) * (prefixes - prefixes.mean(dim=0, keepdim=True)) # (N, T)
+        return prefixes
+
+    def d_inner_d_cross_vec_product(self, trajs, v: torch.Tensor, use_baseline: bool = False, verbose: bool = True) -> torch.Tensor:
         """
         Compute (d_L_inner / d_phi d_theta) @ v
         without forming the mixed-derivative matrix.
@@ -444,14 +473,23 @@ class FisherNHD:
 
         out = torch.zeros(self.reward_num_params, dtype=torch.float32, device=self.device)
 
-        for traj in tqdm(trajs, desc="Cross vec product", leave=False, disable=not verbose):
+        if use_baseline:
+            prefixes = self._centered_prefixes(trajs, v)
+        else:
+            prefixes = None
+
+        for i, traj in enumerate(tqdm(trajs, desc="Cross vec product", leave=False, disable=not verbose)):
             states = to_device(traj["states"], self.device)
             actions = to_device(traj["actions"], self.device)
             T = states.size(0)
             weights = discount_weights(T, self.gamma, self.device, torch.float32)
 
-            jv = self._jvp_grad_log_pi_a_s(states, actions, v).detach()
-            prefix_sum_jv = torch.cumsum(jv, dim=0)
+            if use_baseline:
+                prefix_sum_jv = prefixes[i, :T]
+            else:
+                jv = self._jvp_grad_log_pi_a_s(states, actions, v).detach()
+                prefix_sum_jv = torch.cumsum(jv, dim=0)
+
             rewards = self.reward(states, actions) # (T,)
 
             scalar = torch.sum(rewards * weights * prefix_sum_jv)
@@ -729,7 +767,7 @@ class FisherNHD:
         # 3. Cross product
         with RAM() as ram:
             with RecordTime() as timer:
-                hypergradient = -self.d_inner_d_cross_vec_product(agent_trajs, fisher_inv_d_outer_d_policy)
+                hypergradient = -self.d_inner_d_cross_vec_product(agent_trajs, fisher_inv_d_outer_d_policy, self.use_baseline)
 
         self.cross_product_time = timer.elapsed
         self.cross_product_start_rss_mb = ram.metrics["start_rss_mb"]
