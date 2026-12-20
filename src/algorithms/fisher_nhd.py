@@ -34,7 +34,7 @@ class FisherNHD:
         max_grad_norm: float | None = None,
         scheduler_gamma: float = 1.0,
         implementation: Literal["streaming", "materialized"] = "streaming",
-        mode: Literal["explicit", "cg", "sketch"] = "explicit",
+        mode: Literal["explicit", "cg", "sketch", "identity"] = "explicit",
         cg_max_iters: int | None = None,
         cg_tol: float | None = None,
         sketch_size: int | None = None,
@@ -44,8 +44,8 @@ class FisherNHD:
         optimizer: str = "sgd",
     ):
 
-        if mode not in {"explicit", "cg", "sketch"}:
-            raise ValueError(f"Unknown Fisher solve mode: {mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
+        if mode not in {"explicit", "cg", "sketch", "identity"}:
+            raise ValueError(f"Unknown Fisher solve mode: {mode}. Expected explicit, cg, sketch or identity.")
 
         if mode == "cg":
             if cg_max_iters is None or cg_max_iters <= 0:
@@ -705,7 +705,11 @@ class FisherNHD:
         self.outer_grad_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
 
         # 2. Inverse-Fisher-vector product
-        if implementation == "materialized":
+        if self.mode == "identity":
+            with RAM() as ram, RecordTime() as timer:
+                fisher_inv_d_outer_d_policy = d_outer_d_policy
+
+        elif implementation == "materialized":
             D = self._weighted_score_matrix(agent_trajs)
 
             # # HARDCODE
