@@ -11,7 +11,7 @@ from src.evaluation.metrics import inner_loss, learned_reward_stats, outer_loss,
 from src.irl.builders import SUPPORTED_AGENTS, build_agent, build_arch
 from src.utils.checkpoint import save_checkpoint
 from src.utils.data import load_trajectories
-from src.utils.resources import RAM, RecordTime
+from src.utils.resources import ResourceMonitor
 from src.utils.seeding import set_random_seed
 from src.utils.torch import num_params
 from src.utils.trajectories import collect_trajectories, mean_trajectory_length, mean_trajectory_return
@@ -20,7 +20,7 @@ from src.utils.trajectories import collect_trajectories, mean_trajectory_length,
 def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | Path, log_every: int, logger):
 
     def log_memory_snapshot(tag: str) -> None:
-        memory = RAM.current()
+        memory = ResourceMonitor.current()
 
         logger.info(
             f"Memory snapshot | {tag}: "
@@ -43,6 +43,19 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
 
     if log_every <= 0:
         raise ValueError(f"`log_every` must be positive, got {log_every}.")
+
+    n_outer_steps = int(fisher_cfg["n_outer_steps"])
+    n_inner_steps = int(fisher_cfg["n_inner_steps"])
+    n_agent_trajs = int(fisher_cfg["n_agent_trajs"])
+
+    initial_identity_steps = int(fisher_cfg.get("initial_identity_steps", 0))
+
+    condition_every = fisher_cfg.get("condition_every", 0)
+    if type(condition_every) is not int or condition_every < 0:
+        raise ValueError("condition_every must be a nonnegative integer (0 disables diagnostics).")
+
+    if not 0 <= initial_identity_steps <= n_outer_steps:
+        raise ValueError("Expected 0 <= initial_identity_steps <= n_outer_steps.")
 
     set_random_seed(int(fisher_cfg["random_seed"]))
 
@@ -118,10 +131,6 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         agent.replay_buffer.extend_from_trajectories(random_train_trajs)
 
     log_memory_snapshot("after replay buffer initialization")
-
-    n_outer_steps = int(fisher_cfg["n_outer_steps"])
-    n_inner_steps = int(fisher_cfg["n_inner_steps"])
-    n_agent_trajs = int(fisher_cfg["n_agent_trajs"])
 
     policy_old: torch.nn.Module = None
 
@@ -248,6 +257,8 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         {
             "n_outer_steps": n_outer_steps,
             "n_inner_steps": n_inner_steps,
+            "initial_identity_steps": initial_identity_steps,
+            "condition_every": condition_every,
             "n_agent_trajs": n_agent_trajs,
             "alpha": fisher_cfg["alpha"],
             "beta": fisher_cfg["beta"],
@@ -260,6 +271,7 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
             "sketch_size": "None" if fisher_cfg.get("sketch_size") is None else fisher_cfg["sketch_size"],
             "sketch_decomposition": "None" if fisher_cfg.get("sketch_decomposition") is None else fisher_cfg["sketch_decomposition"],
             "fisher_batch_size": fisher_cfg["fisher_batch_size"],
+            "use_baseline": outer_optimizer.use_baseline,
             "lr_reward": fisher_cfg["lr_reward"],
             "max_grad_norm": fisher_cfg["max_grad_norm"],
             "scheduler_gamma": fisher_cfg["scheduler_gamma"],
@@ -309,8 +321,8 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
 
     log_memory_snapshot("before training")
 
-    ram_monitor = RAM()
-    ram_monitor.start()
+    training_monitor = ResourceMonitor()
+    training_monitor.start()
 
     total_optimization_time = 0.0
 
@@ -355,13 +367,14 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
     def log_and_checkpoint(outer_step: int, agent_trajs) -> None:
         nonlocal best_l_outer
 
-        ram_metrics = ram_monitor.snapshot()
+        ram_metrics = training_monitor.snapshot()
 
         lr_outer_current = outer_optimizer.optimizer.param_groups[0]["lr"]
         raw_hypgrad_norm = outer_optimizer.raw_grad_norm
         clipped_hypgrad_norm = outer_optimizer.clipped_grad_norm
 
         l_outer_value = outer_loss(policy, expert_valid_trajs, agent.gamma)
+        l_inner_value = inner_loss(policy, reward, agent_trajs, agent.gamma, agent.alpha, agent.beta, policy_old)
 
         agent_len = mean_trajectory_length(agent_trajs)
         expert_len = mean_trajectory_length(expert_train_trajs)
@@ -378,6 +391,8 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         random_learned_return = float(random_reward_stats["return_mean"])
         expert_step_mean = float(expert_reward_stats["step_mean"])
         random_step_mean = float(random_reward_stats["step_mean"])
+
+        agent_step_mean = float(learned_reward_stats(reward, agent_trajs)["step_mean"])
 
         if l_outer_value < best_l_outer:
             best_l_outer = l_outer_value
@@ -398,8 +413,7 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
             f"{outer_step:>5} | {l_outer_value:>10.3f} | {agent_len:>10.1f} | "
             f"{expert_len:>10.1f} | {agent_ret:>10.1f} | {expert_ret:>10.1f} | "
             f"{rank_corr_value:>9.3f} | {policy_nll_value:>10.3f} | "
-            f"{raw_hypgrad_norm:>10.3f} | {clipped_hypgrad_norm:>10.3f} | "
-            f"{lr_outer_current:>12.2e}"
+            f"{raw_hypgrad_norm:>10.3f} | {clipped_hypgrad_norm:>10.3f} | {lr_outer_current:>12.2e}"
         )
 
         logger.info(
@@ -412,15 +426,17 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
 
         mlflow.log_metrics(
             {
+                "reward/agent_step_mean": agent_step_mean,
+                "reward/expert_agent_gap": expert_step_mean - agent_step_mean,
+                "reward/expert_random_gap": expert_step_mean - random_step_mean,
                 "outer_loss": float(l_outer_value),
+                "inner_loss": float(l_inner_value),
                 "agent_return": float(agent_ret),
                 "expert_return": float(expert_ret),
                 "agent_length": float(agent_len),
                 "expert_length": float(expert_len),
                 "rank_corr": float(rank_corr_value),
                 "policy_nll": float(policy_nll_value),
-                "hypergrad_norm": float(raw_hypgrad_norm),
-                "hypergrad_norm_clipped": float(clipped_hypgrad_norm),
                 "lr_outer": float(lr_outer_current),
                 "reward/expert_return": expert_learned_return,
                 "reward/random_return": random_learned_return,
@@ -444,82 +460,82 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
     )
 
     try:
-        for outer_step in range(0, n_outer_steps + 1):
-            with RAM() as ram:
-                with RecordTime() as timer:
-                    inner_optimize(outer_step)
+        # Step N evaluates the final reward without another outer update.
+        for outer_step in range(n_outer_steps + 1):
+            with ResourceMonitor() as monitor:
+                inner_optimize(outer_step)
 
-            total_optimization_time += timer.elapsed
+            total_optimization_time += monitor.elapsed
 
-            inner_step_times.append(timer.elapsed)
-            inner_step_peak_rss.append(ram.metrics["peak_rss_mb"])
-            inner_step_peak_rss_increase.append(ram.metrics["peak_rss_increase_mb"])
-            inner_step_retained_rss.append(ram.metrics["retained_rss_mb"])
-            inner_step_released_from_peak.append(ram.metrics["released_from_peak_mb"])
+            inner_step_times.append(monitor.elapsed)
+            inner_step_peak_rss.append(monitor.metrics["peak_rss_mb"])
+            inner_step_peak_rss_increase.append(monitor.metrics["peak_rss_increase_mb"])
+            inner_step_retained_rss.append(monitor.metrics["retained_rss_mb"])
+            inner_step_released_from_peak.append(monitor.metrics["released_from_peak_mb"])
 
             logger.info(
                 "Memory | inner step: "
-                f"start={ram.metrics['start_rss_mb']:.2f} MB, "
-                f"peak={ram.metrics['peak_rss_mb']:.2f} MB, "
-                f"end={ram.metrics['end_rss_mb']:.2f} MB, "
-                f"peak increase={ram.metrics['peak_rss_increase_mb']:.2f} MB, "
-                f"retained={ram.metrics['retained_rss_mb']:.2f} MB, "
-                f"released={ram.metrics['released_from_peak_mb']:.2f} MB"
+                f"start={monitor.metrics['start_rss_mb']:.2f} MB, "
+                f"peak={monitor.metrics['peak_rss_mb']:.2f} MB, "
+                f"end={monitor.metrics['end_rss_mb']:.2f} MB, "
+                f"peak increase={monitor.metrics['peak_rss_increase_mb']:.2f} MB, "
+                f"retained={monitor.metrics['retained_rss_mb']:.2f} MB, "
+                f"released={monitor.metrics['released_from_peak_mb']:.2f} MB"
             )
 
             mlflow.log_metrics(
                 {
-                    "timing/inner_step_seconds": float(timer.elapsed),
+                    "timing/inner_step_seconds": float(monitor.elapsed),
+                    "inner/steps": n_inner_steps,
                     "regularization/effective_beta": float(outer_optimizer.beta),
                     "regularization/has_policy_old": float(policy_old is not None),
-                    "resources/inner_step_start_rss_mb": ram.metrics["start_rss_mb"],
-                    "resources/inner_step_peak_rss_mb": ram.metrics["peak_rss_mb"],
-                    "resources/inner_step_end_rss_mb": ram.metrics["end_rss_mb"],
-                    "resources/inner_step_peak_rss_increase_mb": ram.metrics["peak_rss_increase_mb"],
-                    "resources/inner_step_retained_rss_mb": ram.metrics["retained_rss_mb"],
-                    "resources/inner_step_released_from_peak_mb": ram.metrics["released_from_peak_mb"],
+                    "resources/inner_step_start_rss_mb": monitor.metrics["start_rss_mb"],
+                    "resources/inner_step_peak_rss_mb": monitor.metrics["peak_rss_mb"],
+                    "resources/inner_step_end_rss_mb": monitor.metrics["end_rss_mb"],
+                    "resources/inner_step_peak_rss_increase_mb": monitor.metrics["peak_rss_increase_mb"],
+                    "resources/inner_step_retained_rss_mb": monitor.metrics["retained_rss_mb"],
+                    "resources/inner_step_released_from_peak_mb": monitor.metrics["released_from_peak_mb"],
                 },
                 step=outer_step,
             )
 
-            with RAM() as ram:
-                with RecordTime() as timer:
-                    agent_train_trajs = collect_trajectories(
-                        env=env,
-                        policy=policy,
-                        n=n_agent_trajs,
-                        deterministic=False,
-                        desc="agent train trajs",
-                        verbose=True,
-                    )
+            with ResourceMonitor() as monitor:
+                agent_train_trajs = collect_trajectories(
+                    env=env,
+                    policy=policy,
+                    n=n_agent_trajs,
+                    deterministic=False,
+                    desc="agent train trajs",
+                    verbose=True,
+                )
 
-            total_optimization_time += timer.elapsed
+            total_optimization_time += monitor.elapsed
 
-            trajectory_collection_times.append(timer.elapsed)
-            trajectory_collection_peak_rss.append(ram.metrics["peak_rss_mb"])
-            trajectory_collection_peak_rss_increase.append(ram.metrics["peak_rss_increase_mb"])
-            trajectory_collection_retained_rss.append(ram.metrics["retained_rss_mb"])
-            trajectory_collection_released_from_peak.append(ram.metrics["released_from_peak_mb"])
+            trajectory_collection_times.append(monitor.elapsed)
+            trajectory_collection_peak_rss.append(monitor.metrics["peak_rss_mb"])
+            trajectory_collection_peak_rss_increase.append(monitor.metrics["peak_rss_increase_mb"])
+            trajectory_collection_retained_rss.append(monitor.metrics["retained_rss_mb"])
+            trajectory_collection_released_from_peak.append(monitor.metrics["released_from_peak_mb"])
 
             logger.info(
                 "Memory | trajectory collection: "
-                f"start={ram.metrics['start_rss_mb']:.2f} MB, "
-                f"peak={ram.metrics['peak_rss_mb']:.2f} MB, "
-                f"end={ram.metrics['end_rss_mb']:.2f} MB, "
-                f"peak increase={ram.metrics['peak_rss_increase_mb']:.2f} MB, "
-                f"retained={ram.metrics['retained_rss_mb']:.2f} MB, "
-                f"released={ram.metrics['released_from_peak_mb']:.2f} MB"
+                f"start={monitor.metrics['start_rss_mb']:.2f} MB, "
+                f"peak={monitor.metrics['peak_rss_mb']:.2f} MB, "
+                f"end={monitor.metrics['end_rss_mb']:.2f} MB, "
+                f"peak increase={monitor.metrics['peak_rss_increase_mb']:.2f} MB, "
+                f"retained={monitor.metrics['retained_rss_mb']:.2f} MB, "
+                f"released={monitor.metrics['released_from_peak_mb']:.2f} MB"
             )
 
             mlflow.log_metrics(
                 {
-                    "timing/trajectory_collection_seconds": float(timer.elapsed),
-                    "resources/trajectory_collection_start_rss_mb": ram.metrics["start_rss_mb"],
-                    "resources/trajectory_collection_peak_rss_mb": ram.metrics["peak_rss_mb"],
-                    "resources/trajectory_collection_end_rss_mb": ram.metrics["end_rss_mb"],
-                    "resources/trajectory_collection_peak_rss_increase_mb": ram.metrics["peak_rss_increase_mb"],
-                    "resources/trajectory_collection_retained_rss_mb": ram.metrics["retained_rss_mb"],
-                    "resources/trajectory_collection_released_from_peak_mb": ram.metrics["released_from_peak_mb"],
+                    "timing/trajectory_collection_seconds": float(monitor.elapsed),
+                    "resources/trajectory_collection_start_rss_mb": monitor.metrics["start_rss_mb"],
+                    "resources/trajectory_collection_peak_rss_mb": monitor.metrics["peak_rss_mb"],
+                    "resources/trajectory_collection_end_rss_mb": monitor.metrics["end_rss_mb"],
+                    "resources/trajectory_collection_peak_rss_increase_mb": monitor.metrics["peak_rss_increase_mb"],
+                    "resources/trajectory_collection_retained_rss_mb": monitor.metrics["retained_rss_mb"],
+                    "resources/trajectory_collection_released_from_peak_mb": monitor.metrics["released_from_peak_mb"],
                 },
                 step=outer_step,
             )
@@ -527,15 +543,44 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
             log_and_checkpoint(outer_step, agent_train_trajs)
 
             if outer_step < n_outer_steps:
-                with RecordTime() as timer:
-                    outer_optimizer.step(expert_train_trajs, agent_train_trajs)
+                outer_optimizer.mode = "identity" if outer_step < initial_identity_steps else str(fisher_cfg["mode"])
+                lr = outer_optimizer.optimizer.param_groups[0]["lr"]
+                logger.info(f"Update {outer_step + 1} | mode={outer_optimizer.mode} | lr={lr:g}")
+                compute_conditions = (
+                    condition_every > 0
+                    and outer_optimizer.mode != "identity"
+                    and (outer_step - initial_identity_steps) % condition_every == 0
+                )
+                with ResourceMonitor() as monitor:
+                    gradient = outer_optimizer.step(expert_train_trajs, agent_train_trajs, compute_condition_numbers=compute_conditions)
+
+                if compute_conditions:
+                    stats = outer_optimizer.condition_numbers
+                    metrics = {f"conditioning/{key}": float(value) for key, value in stats.items()}
+                    # MLflow's SQL backend stores infinity as the largest finite float.
+                    for key, value in stats.items():
+                        if key.endswith("_condition_number"):
+                            metrics[f"conditioning/{key}_is_inf"] = int(np.isinf(value))
+                    metrics["timing/condition_numbers_seconds"] = outer_optimizer.condition_time
+                    mlflow.log_metrics(metrics, step=outer_step)
+                    if not stats["converged"]:
+                        logger.warning(f"Fisher power iteration did not converge at step {outer_step}.")
+
+                if env_cfg["name"] == "hopper":
+                    # Hopper's scalar output bias is the last component of the flat gradient.
+                    norm = outer_optimizer.clipped_grad_norm
+                    mlflow.log_metrics({
+                        "hypergrad/bias_norm_sq_fraction": (gradient[-1].item() / norm) ** 2 if norm else 0.,
+                        "reward/output_bias": reward.net[-1].bias.item(),
+                    }, step=outer_step)
 
                 policy_old = copy.deepcopy(policy)
                 policy_old.eval()
                 policy_old.requires_grad_(False)
 
-                total_optimization_time += timer.elapsed
-                outer_step_times.append(timer.elapsed)
+                outer_step_time = monitor.elapsed - outer_optimizer.condition_time
+                total_optimization_time += outer_step_time
+                outer_step_times.append(outer_step_time)
 
                 hypergradient_times.append(outer_optimizer.hypergradient_time)
                 outer_grad_times.append(outer_optimizer.outer_grad_time)
@@ -613,6 +658,10 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
 
                 mlflow.log_metrics(
                     {
+                        "schedule/is_identity": int(outer_optimizer.mode == "identity"),
+                        "schedule/lr_reward": lr,
+                        "hypergrad_norm": outer_optimizer.raw_grad_norm,
+                        "hypergrad_norm_clipped": outer_optimizer.clipped_grad_norm,
                         "timing/outer_step_seconds": float(outer_step_times[-1]),
                         "timing/hypergradient_seconds": float(hypergradient_times[-1]),
                         "timing/outer_grad_seconds": float(outer_grad_times[-1]),
@@ -716,7 +765,7 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
                     )
 
     finally:
-        ram_metrics = ram_monitor.stop()
+        ram_metrics = training_monitor.stop()
 
         def summarize(values):
             if len(values) == 0:

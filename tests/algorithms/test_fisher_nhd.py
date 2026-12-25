@@ -69,6 +69,88 @@ def score_matrix(nhd: FisherNHD, trajectories):
 # FISHER MATRIX
 
 
+@pytest.mark.parametrize("n_trajs", [1, 2])
+def test_fisher_condition_numbers(nhd, trajectories, n_trajs):
+    trajs = trajectories[:n_trajs]
+    D = nhd._weighted_score_matrix(trajs, verbose=False)
+    largest = torch.linalg.eigvalsh(D.double().T @ D.double())[-1].item()
+    state = torch.get_rng_state()
+    with torch.no_grad():
+        streaming = nhd.fisher_condition_numbers_streaming(trajs)
+        materialized = nhd.fisher_condition_numbers_materialized(D)
+    assert torch.equal(state, torch.get_rng_state())
+    for stats in (streaming, materialized):
+        assert stats["converged"]
+        assert stats["fisher_lambda_max"] == pytest.approx(largest, rel=1e-5)
+        # The two softmax logits share a shift symmetry even when N >= d.
+        assert stats["fisher_lambda_min"] == 0
+        assert stats["fisher_condition_number"] == float("inf")
+        assert stats["regularized_fisher_condition_number"] == pytest.approx(1 + largest / nhd.fisher_reg, rel=1e-5)
+
+
+def test_fisher_condition_numbers_full_rank(nhd):
+    D = torch.diag(torch.tensor([1., 2., 2., 3.], dtype=torch.float64))
+    assert not nhd.fisher_condition_numbers_materialized(D, max_iters=1)["converged"]
+    stats = nhd.fisher_condition_numbers_materialized(D)
+    assert stats["converged"]
+    assert stats["fisher_condition_number"] == pytest.approx(9.)
+    assert stats["regularized_fisher_condition_number"] == pytest.approx(9.01 / 1.01)
+
+
+def test_fisher_condition_numbers_zero(nhd):
+    D = torch.zeros(4, 4)
+    assert nhd.fisher_condition_numbers_materialized(D)["regularized_fisher_condition_number"] == 1
+    nhd.fisher_reg = 0
+    assert nhd.fisher_condition_numbers_materialized(D)["regularized_fisher_condition_number"] == float("inf")
+
+
+@pytest.mark.parametrize("implementation", ["streaming", "materialized"])
+@pytest.mark.parametrize("mode", ["identity", "explicit", "sketch"])
+def test_step_condition_numbers_are_optional_and_current(nhd, trajectories, implementation, mode):
+    nhd.mode = mode
+    nhd.implementation = implementation
+    nhd.sketch_size = 2
+    nhd.sketch_decomposition = "qr_svd"
+    nhd.step(trajectories, trajectories, compute_condition_numbers=True)
+    stats = nhd.condition_numbers
+    if mode == "identity":
+        assert not stats
+    else:
+        assert stats["fisher_condition_number"] == float("inf")
+        assert stats["regularized_fisher_condition_number"] > 1
+        assert nhd.condition_time > 0
+        assert ("ztz_condition_number" in stats) == (mode == "sketch")
+        assert ("regularized_ztz_condition_number" in stats) == (mode == "sketch")
+    assert nhd.hypergradient_time >= nhd.fisher_solve_time >= 0
+    nhd.step(trajectories, trajectories)
+    assert not nhd.condition_numbers
+    assert nhd.condition_time == 0
+
+
+@pytest.mark.parametrize("implementation", ["materialized", "streaming"])
+@pytest.mark.parametrize("use_baseline", [False, True])
+def test_identity_hypergradient(trajectories, monkeypatch, implementation, use_baseline):
+    nhd = FisherNHD(
+        reward=DummyReward(), policy=DummyPolicy(), gamma=0.9, alpha=0.5, beta=0.0,
+        lr=1e-2, fisher_reg=1000, mode="identity", implementation=implementation,
+        use_baseline=use_baseline,
+    )
+
+    def unexpected_fisher(*args, **kwargs):
+        pytest.fail("Identity must skip Fisher construction and solves")
+
+    for name in dir(FisherNHD):
+        if name.startswith("fisher_solve_") or name in {
+            "_weighted_score_matrix", "explicit_fisher", "_fisher_vector_product",
+        }:
+            monkeypatch.setattr(nhd, name, unexpected_fisher)
+
+    g = nhd.d_outer_d_policy(trajectories)
+    expected = -nhd.d_inner_d_cross_vec_product(trajectories, g, use_baseline=use_baseline)
+    actual = nhd.hypergradient(trajectories, trajectories, implementation)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize("implementation", ["materialized", "streaming"])
 def test_explicit_baseline(nhd, trajectories, monkeypatch, implementation):
     nhd.use_baseline = True
@@ -89,6 +171,36 @@ def test_explicit_baseline(nhd, trajectories, monkeypatch, implementation):
         + 6 * nhd.gamma**2 * torch.ones(3)
     ) / 2
     torch.testing.assert_close(raw, expected_raw)
+
+
+@pytest.mark.parametrize("implementation", ["streaming", "materialized"])
+@pytest.mark.parametrize("baseline", [False, True])
+def test_sketch_score_prefix_sums(trajectories, implementation, baseline):
+    torch.manual_seed(13)
+    nhd = FisherNHD(
+        DummyReward(), DummyPolicy(), gamma=0.9, alpha=0.5, beta=0.0,
+        lr=1e-2, fisher_reg=0.1, mode="sketch", sketch_size=2,
+        sketch_decomposition="qr_svd", use_baseline=baseline,
+    )
+    g = nhd.d_outer_d_policy(trajectories, verbose=False)
+    v = nhd.fisher_solve_sketch_streaming(trajectories, g, 2, verbose=False)
+    # Independent finite sum, including a shorter episode in the baseline.
+    scores = [nhd._grad_log_pi_a_s(t["states"], t["actions"]) @ v for t in trajectories]
+
+    def prefix_sum(i, t):
+        return scores[i][:t + 1].sum()
+
+    expected = torch.zeros(nhd.reward_num_params)
+    for i, trajectory in enumerate(trajectories):
+        for t, state in enumerate(trajectory["states"]):
+            weight = prefix_sum(i, t)
+            if baseline:
+                weight -= prefix_sum(1 - i, t)
+            # DummyReward is affine in state, with a scalar bias.
+            expected += nhd.gamma ** t * weight * torch.cat([state, torch.ones(1)])
+
+    actual = nhd.hypergradient(trajectories, trajectories, implementation)
+    torch.testing.assert_close(actual, expected / len(trajectories), atol=1e-5, rtol=1e-5)
 
 
 def test_explicit_fisher_is_symmetric(nhd: FisherNHD, trajectories):

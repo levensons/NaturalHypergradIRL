@@ -218,12 +218,10 @@ class SAC:
     @torch.no_grad()
     def soft_update(self):
         for tp, p in zip(self.q1_target.parameters(), self.q1.parameters()):
-            tp.mul_(1.0 - self.tau)
-            tp.add_(self.tau * p)
+            tp.lerp_(p, self.tau)
 
         for tp, p in zip(self.q2_target.parameters(), self.q2.parameters()):
-            tp.mul_(1.0 - self.tau)
-            tp.add_(self.tau * p)
+            tp.lerp_(p, self.tau)
 
     def optimize(
         self,
