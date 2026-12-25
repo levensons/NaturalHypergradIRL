@@ -72,8 +72,8 @@ class ResourceMonitor:
             raise RuntimeError("Resource monitor is not running.")
 
         self._stop_event.set()
-        self.metrics = self._read_metrics()
         self._thread.join()
+        self.metrics = self._read_metrics()
         self._thread = None
         self.elapsed = self.metrics["elapsed_seconds"]
         return self.metrics
