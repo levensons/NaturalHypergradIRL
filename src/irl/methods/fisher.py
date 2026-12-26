@@ -574,9 +574,10 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
                         "reward/output_bias": reward.net[-1].bias.item(),
                     }, step=outer_step)
 
-                policy_old = copy.deepcopy(policy)
-                policy_old.eval()
-                policy_old.requires_grad_(False)
+                if float(fisher_cfg["beta"]) > 0:
+                    policy_old = copy.deepcopy(policy)
+                    policy_old.eval()
+                    policy_old.requires_grad_(False)
 
                 outer_step_time = monitor.elapsed - outer_optimizer.condition_time
                 total_optimization_time += outer_step_time

@@ -7,7 +7,7 @@ import psutil
 class ResourceMonitor:
     MIB = 1024**2
 
-    def __init__(self, interval: float = 1e-6):
+    def __init__(self, interval: float = 1e-2):
         if interval <= 0:
             raise ValueError(f"interval must be positive, got {interval}")
 

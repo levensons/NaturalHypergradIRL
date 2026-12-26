@@ -912,16 +912,16 @@ class FisherNHD:
             log_probs = self.policy.log_prob(states, actions)
             rewards = self.reward(states, actions).detach()
 
-            if self.beta > 0:
-                with torch.no_grad():
-                    old_log_probs = policy_old.log_prob(states, actions)
-            else:
-                old_log_probs = torch.zeros_like(log_probs)
-
             T = log_probs.numel()
             weights = discount_weights(T, self.gamma, self.device, log_probs.dtype)
 
-            per_step_loss = weights * ((self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards)
+            if self.beta > 0:
+                with torch.no_grad():
+                    old_log_probs = policy_old.log_prob(states, actions)
+                per_step_loss = weights * ((self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards)
+            else:
+                per_step_loss = weights * (self.alpha * log_probs.detach() - rewards)
+
             tail_losses = torch.flip(torch.cumsum(torch.flip(per_step_loss, dims=[0]), dim=0), dims=[0]).detach()
 
             score_term = torch.autograd.grad(
