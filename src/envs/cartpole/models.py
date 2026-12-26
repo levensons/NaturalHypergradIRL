@@ -1,3 +1,5 @@
+from functools import partialmethod
+
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -105,16 +107,19 @@ class Policy(nn.Module):
     def forward(self, states: torch.Tensor) -> torch.Tensor:
         return self.net(states)
 
-    def action_distribution(self, states: torch.Tensor) -> Categorical:
-        return Categorical(logits=self.forward(states))
+    def action_distribution(self, states: torch.Tensor, *, validate_args=None) -> Categorical:
+        return Categorical(logits=self.forward(states), validate_args=validate_args)
 
-    def log_prob(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+    def log_prob(self, states: torch.Tensor, actions: torch.Tensor, *, validate_args=None) -> torch.Tensor:
         if actions.ndim > 0 and actions.shape[-1] == 1:
             actions = actions.squeeze(-1)
 
-        dist = self.action_distribution(states)
+        dist = self.action_distribution(states, validate_args=validate_args)
         log_probs = dist.log_prob(actions.long())
         return log_probs
+
+    # Distribution validation uses data-dependent control flow unsupported by vmap.
+    log_prob_for_vmap = partialmethod(log_prob, validate_args=False)
 
     def sample(
         self,

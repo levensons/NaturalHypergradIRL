@@ -100,7 +100,7 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         alpha=float(fisher_cfg["alpha"]),
         beta=float(fisher_cfg["beta"]),
         lr=float(fisher_cfg["lr_reward"]),
-        optimizer=fisher_cfg.get("optimizer", "adam"),
+        optimizer=fisher_cfg["optimizer"],
         fisher_reg=float(fisher_cfg["fisher_reg"]),
         max_grad_norm=fisher_cfg["max_grad_norm"],
         scheduler_gamma=float(fisher_cfg["scheduler_gamma"]),
@@ -112,6 +112,7 @@ def train_fisher(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         sketch_decomposition=None if fisher_cfg.get("sketch_decomposition") is None else str(fisher_cfg.get("sketch_decomposition")),
         fisher_batch_size=int(fisher_cfg["fisher_batch_size"]),
         use_baseline=fisher_cfg["use_baseline"],
+        use_vmap=fisher_cfg["use_vmap"],
     )
 
     log_memory_snapshot("after FisherNHD")

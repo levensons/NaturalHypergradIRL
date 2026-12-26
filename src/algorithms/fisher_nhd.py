@@ -22,6 +22,16 @@ OPTIMIZERS = {
 }
 
 
+class _PolicyLogProb(nn.Module):
+    def __init__(self, policy):
+        super().__init__()
+        self.policy = policy
+
+    def forward(self, state, action):
+        log_prob = getattr(self.policy, "log_prob_for_vmap", self.policy.log_prob)
+        return log_prob(state.unsqueeze(0), action.unsqueeze(0)).reshape(())
+
+
 class FisherNHD:
     def __init__(
         self,
@@ -32,6 +42,7 @@ class FisherNHD:
         beta: float,
         lr: float,
         fisher_reg: float,
+        optimizer: str = "sgd",
         max_grad_norm: float | None = None,
         scheduler_gamma: float = 1.0,
         implementation: Literal["streaming", "materialized"] = "streaming",
@@ -41,8 +52,8 @@ class FisherNHD:
         sketch_size: int | None = None,
         sketch_decomposition: Literal["svd", "qr_svd"] = "svd",
         fisher_batch_size: int = 256,
-        use_baseline: bool = False,
-        optimizer: str = "sgd",
+        use_baseline: bool = True,
+        use_vmap: bool = True,
     ):
 
         if mode not in {"explicit", "cg", "sketch", "identity"}:
@@ -99,6 +110,7 @@ class FisherNHD:
         self.sketch_decomposition = sketch_decomposition
         self.fisher_batch_size = fisher_batch_size
         self.use_baseline = use_baseline
+        self.use_vmap = use_vmap
 
         self.optimizer = OPTIMIZERS[optimizer.lower()](self.reward.parameters(), lr=lr)
         self.scheduler = torch.optim.lr_scheduler.ExponentialLR(self.optimizer, scheduler_gamma)
@@ -290,24 +302,35 @@ class FisherNHD:
 
         return torch.cat(rows, dim=0)
 
-    def _grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        T = states.size(0)
+    def _grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor, use_vmap: bool | None = None) -> torch.Tensor:
+        """
+        Per-transition scores in policy.parameters() order, shape (T, policy_dim)
+        """
+        if use_vmap is None:
+            use_vmap = self.use_vmap
 
-        log_pi_a_s = self.policy.log_prob(states, actions)  # (T,)
-        grad_outputs = torch.eye(T, dtype=log_pi_a_s.dtype, device=self.device)  # (T, T)
+        if not use_vmap:
+            log_pi_a_s = self.policy.log_prob(states, actions)
+            grad_outputs = torch.eye(states.size(0), dtype=log_pi_a_s.dtype, device=log_pi_a_s.device)
+            grads = torch.autograd.grad(
+                log_pi_a_s,
+                self.policy.parameters(),
+                grad_outputs=grad_outputs,
+                is_grads_batched=True,
+            )
+            return flat_grad(grads, flat_dim=1).detach()
 
-        grads = torch.autograd.grad(
-            log_pi_a_s,
-            self.policy.parameters(),
-            grad_outputs=grad_outputs,
-            is_grads_batched=True,
-            retain_graph=False,
-            create_graph=False,
-        )
-        grads = flat_grad(grads, flat_dim=1).detach()  # (T, policy_dim)
+        module = _PolicyLogProb(self.policy)
+        params = {name: p.detach() for name, p in module.named_parameters()}
+        buffers = dict(module.named_buffers())
 
-        return grads
-    
+        def log_prob_single(params, state, action):
+            return torch.func.functional_call(module, (params, buffers), (state, action))
+
+        grad_one = torch.func.grad(log_prob_single)
+        grads = torch.func.vmap(grad_one, in_dims=(None, 0, 0))(params, states.detach(), actions.detach())
+        return flat_grad(grads.values(), flat_dim=1).detach()
+
     def _jvp_grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """
         Compute J @ v, where J = d(log_pi_a_s)/d(theta), (T, policy_dim)
@@ -636,7 +659,7 @@ class FisherNHD:
 
         return x
 
-    def fisher_solve_sketch_streaming(self, agent_trajs, g: torch.Tensor, sketch_size: int, verbose: bool = True, compute_condition_numbers: bool = False) -> torch.Tensor:
+    def fisher_solve_sketch_streaming(self, agent_trajs, g: torch.Tensor, sketch_size: int, compute_condition_numbers: bool = False, verbose: bool = True) -> torch.Tensor:
         sketch = CBSCFD(dim=self.policy_num_params, m=sketch_size, reg=self.fisher_reg, dtype=torch.float32, decomposition=self.sketch_decomposition)
 
         states_buffer = []

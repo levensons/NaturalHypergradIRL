@@ -3,6 +3,9 @@ import torch
 import torch.nn as nn
 
 from src.algorithms.fisher_nhd import FisherNHD
+from src.envs.cartpole.models import Policy as CartPolePolicy
+from src.envs.hopper.models import Policy as HopperPolicy
+from src.envs.lqr.models import Policy as LQRPolicy
 
 
 class DummyPolicy(nn.Module):
@@ -418,6 +421,52 @@ def test_grad_log_pi_shape_and_finiteness(nhd: FisherNHD, trajectories):
 
     assert grads.shape == (states.shape[0], nhd.policy_num_params)
     assert torch.isfinite(grads).all()
+
+
+def individual_scores(policy, states, actions):
+    params = list(policy.parameters())
+    rows = []
+    for i in range(len(states)):
+        value = policy.log_prob(states[i:i + 1], actions[i:i + 1]).sum()
+        rows.append(torch.cat([g.flatten() for g in torch.autograd.grad(value, params)]))
+    return torch.stack(rows)
+
+
+@pytest.mark.parametrize("batch_size", [1, 7])
+@pytest.mark.parametrize("policy_cls", [HopperPolicy, LQRPolicy, CartPolePolicy])
+@pytest.mark.parametrize("use_vmap", [True, False])
+def test_scores_match_individual_gradients(policy_cls, batch_size, use_vmap):
+    torch.manual_seed(42)
+    if policy_cls is CartPolePolicy:
+        policy = policy_cls(4, 2, hidden_dim=8)
+        states = torch.randn(batch_size, 4)
+        actions = torch.arange(batch_size) % 2
+    else:
+        policy = policy_cls(11, 3, -1.0, 1.0, hidden_dim=8)
+        states = torch.randn(batch_size, 11)
+        actions = torch.randn(batch_size, 3).tanh()
+        actions[0] = torch.tensor([-1.0, 0.0, 1.0])
+
+    policy.eval()
+    solver = FisherNHD(reward=DummyReward(), policy=policy, gamma=0.99, alpha=0.2, beta=0.0, lr=1e-4, fisher_reg=1e-3)
+    scores = solver._grad_log_pi_a_s(states, actions, use_vmap=use_vmap)
+    assert scores.shape == (batch_size, solver.policy_num_params)
+    assert scores.device == states.device and scores.dtype == states.dtype
+    assert not scores.requires_grad and torch.isfinite(scores).all()
+    assert all(p.grad is None for p in policy.parameters())
+    torch.testing.assert_close(scores, individual_scores(policy, states, actions), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("implementation", ["streaming", "materialized"])
+def test_vmap_sketch_hypergradient(nhd, trajectories, monkeypatch, implementation):
+    nhd.mode = "sketch"
+    nhd.sketch_size = 2
+    nhd.sketch_decomposition = "qr_svd"
+    nhd.use_baseline = True
+    actual = nhd.hypergradient(trajectories[:1], trajectories, implementation)
+    monkeypatch.setattr(nhd, "_grad_log_pi_a_s", lambda s, a: individual_scores(nhd.policy, s, a))
+    expected = nhd.hypergradient(trajectories[:1], trajectories, implementation)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
 
 
 # VALIDATION
