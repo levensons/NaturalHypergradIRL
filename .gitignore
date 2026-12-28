@@ -229,6 +229,7 @@ reports/*
 !reports/.gitkeep
 
 checkpoints/
+junk/
 
 config/*/test/
 sbatch/*/test/

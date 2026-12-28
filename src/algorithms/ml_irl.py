@@ -3,7 +3,7 @@ from torch import nn
 
 from src.utils.torch import flat_grad, assign_flat_gradients, to_device
 from src.utils.trajectories import discount_weights
-from src.utils.resources import RAM, RecordTime
+from src.utils.resources import ResourceMonitor
 
 
 class MLIRL:
@@ -79,17 +79,16 @@ class MLIRL:
         return gradient
 
     def step(self, expert_trajs, agent_trajs) -> torch.Tensor:
-        with RAM() as ram:
-            with RecordTime() as timer:
-                gradient = self.gradient(expert_trajs, agent_trajs)
+        with ResourceMonitor() as monitor:
+            gradient = self.gradient(expert_trajs, agent_trajs)
 
-        self.gradient_time = timer.elapsed
-        self.gradient_start_rss_mb = ram.metrics["start_rss_mb"]
-        self.gradient_peak_rss_mb = ram.metrics["peak_rss_mb"]
-        self.gradient_end_rss_mb = ram.metrics["end_rss_mb"]
-        self.gradient_peak_rss_increase_mb = ram.metrics["peak_rss_increase_mb"]
-        self.gradient_retained_rss_mb = ram.metrics["retained_rss_mb"]
-        self.gradient_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
+        self.gradient_time = monitor.elapsed
+        self.gradient_start_rss_mb = monitor.metrics["start_rss_mb"]
+        self.gradient_peak_rss_mb = monitor.metrics["peak_rss_mb"]
+        self.gradient_end_rss_mb = monitor.metrics["end_rss_mb"]
+        self.gradient_peak_rss_increase_mb = monitor.metrics["peak_rss_increase_mb"]
+        self.gradient_retained_rss_mb = monitor.metrics["retained_rss_mb"]
+        self.gradient_released_from_peak_mb = monitor.metrics["released_from_peak_mb"]
 
         if not torch.isfinite(gradient).all():
             raise FloatingPointError("ML-IRL gradient contains NaN or Inf.")

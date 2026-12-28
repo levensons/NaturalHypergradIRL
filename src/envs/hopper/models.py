@@ -1,3 +1,5 @@
+from functools import partialmethod
+
 import torch
 from torch import nn
 
@@ -99,17 +101,17 @@ class Policy(nn.Module):
         log_std = torch.clamp(log_std, min=self.log_std_min, max=self.log_std_max)
         return mean, log_std
 
-    def action_distribution(self, states: torch.Tensor):
+    def action_distribution(self, states: torch.Tensor, *, validate_args=None):
         # states: (B, state_dim)
         # actions: (B, action_dim)
         mean, log_std = self.forward(states)  # (B, action_dim) x 2
-        dist = torch.distributions.Normal(mean, torch.exp(log_std))
+        dist = torch.distributions.Normal(mean, torch.exp(log_std), validate_args=validate_args)
         return dist
 
-    def log_prob(self, states: torch.Tensor, actions: torch.Tensor):
+    def log_prob(self, states: torch.Tensor, actions: torch.Tensor, *, validate_args=None):
         # states: (B, state_dim)
         # actions: (B, action_dim)
-        dist = self.action_distribution(states)
+        dist = self.action_distribution(states, validate_args=validate_args)
 
         squashed_actions = (actions - self.action_bias) / self.action_scale  # (-1, 1)
         squashed_actions = torch.clamp(squashed_actions, min=-1.0 + 1e-6, max=1.0 - 1e-6)
@@ -120,6 +122,9 @@ class Policy(nn.Module):
         correction = torch.log(self.action_scale * (1.0 - torch.pow(squashed_actions, 2)))
         log_probs = log_probs - correction
         return log_probs.sum(dim=-1)  # (B,)
+
+    # Distribution validation uses data-dependent control flow unsupported by vmap.
+    log_prob_for_vmap = partialmethod(log_prob, validate_args=False)
 
     def sample(
         self,

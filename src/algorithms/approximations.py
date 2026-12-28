@@ -3,7 +3,7 @@ from typing import Literal
 
 import torch
 
-from src.utils.resources import RAM
+from src.utils.resources import ResourceMonitor
 
 
 class CBSCFD:
@@ -45,6 +45,8 @@ class CBSCFD:
         self.svd_time = 0.0
         self.svd_count = 0
         self.solve_time = 0.0
+        self.condition_time = 0.0
+        self.condition_numbers: dict[str, float] | None = None
         self.rows_processed = 0
         self.svd_peak_rss_increase_mb = 0.0
         self.qr_peak_rss_increase_mb = 0.0
@@ -53,19 +55,6 @@ class CBSCFD:
 
     @torch.no_grad()
     def extend(self, rows: torch.Tensor):
-        previous_threads = torch.get_num_threads()
-
-        try:
-            if previous_threads != 1:
-                torch.set_num_threads(1)
-            return self._extend(rows)
-
-        finally:
-            if torch.get_num_threads() != previous_threads:
-                torch.set_num_threads(previous_threads)
-
-    @torch.no_grad()
-    def _extend(self, rows: torch.Tensor):
         start_extend = time.perf_counter()
 
         if rows.ndim == 1:
@@ -77,6 +66,7 @@ class CBSCFD:
         
         # rows: (batch_size, dim)
         rows = rows.to(device=self.Z.device, dtype=self.Z.dtype)
+        self.condition_numbers = None
 
         self.rows_processed += rows.shape[0]
 
@@ -96,13 +86,13 @@ class CBSCFD:
                     # Compare the entire QR + small-SVD path with full SVD.
                     start_svd = time.perf_counter()
 
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         _, R = torch.linalg.qr(self.Z.T, mode="r")
-                    self.qr_peak_rss_increase_mb = max(self.qr_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.qr_peak_rss_increase_mb = max(self.qr_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
 
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         U, S, _ = torch.linalg.svd(R.T, full_matrices=False)
-                    self.svd_peak_rss_increase_mb = max(self.svd_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.svd_peak_rss_increase_mb = max(self.svd_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
 
                     self.svd_time += time.perf_counter() - start_svd
                     self.svd_count += 1
@@ -113,25 +103,25 @@ class CBSCFD:
                     positive = S[:self.m] > 0
                     ratio[positive] = q[positive].sqrt() / S[:self.m][positive]
 
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         top = (U[:, :self.m].T @ self.Z) * ratio[:, None]
-                    self.matmul_peak_rss_increase_mb = max(self.matmul_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.matmul_peak_rss_increase_mb = max(self.matmul_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
 
                     self.alpha.add_(delta)
 
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         self.Z[:self.m].copy_(top)
                         self.Z[self.m:].zero_()
                         self.H.copy_(1 / (q + self.alpha))
-                    self.sketch_update_peak_rss_increase_mb = max(self.sketch_update_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.sketch_update_peak_rss_increase_mb = max(self.sketch_update_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
 
                     del R, U, S, q, ratio, positive, top
 
                 elif self.decomposition == "svd":
                     start_svd = time.perf_counter()
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         _, S, Vh = torch.linalg.svd(self.Z, full_matrices=False)
-                    self.svd_peak_rss_increase_mb = max(self.svd_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.svd_peak_rss_increase_mb = max(self.svd_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
                     self.svd_time += time.perf_counter() - start_svd
                     self.svd_count += 1
 
@@ -139,12 +129,12 @@ class CBSCFD:
                     self.alpha.add_(delta)
                     S.square_().sub_(delta).clamp_(min=0.0).sqrt_()
 
-                    with RAM() as ram:
+                    with ResourceMonitor() as monitor:
                         Vh.mul_(S.unsqueeze(1))
                         self.Z.copy_(Vh)
                         self.Z[self.m:].zero_()
                         self.H.copy_(1 / (S[:self.m].square() + self.alpha))
-                    self.sketch_update_peak_rss_increase_mb = max(self.sketch_update_peak_rss_increase_mb, ram.metrics["peak_rss_increase_mb"])
+                    self.sketch_update_peak_rss_increase_mb = max(self.sketch_update_peak_rss_increase_mb, monitor.metrics["peak_rss_increase_mb"])
 
                     del Vh, S
 
@@ -203,7 +193,18 @@ class CBSCFD:
         return H_new
 
     @torch.no_grad()
-    def solve(self, g: torch.Tensor, cholesky: bool = True):
+    def _condition_numbers(self, Z: torch.Tensor) -> dict[str, float]:
+        rows = Z.double()
+        largest = torch.linalg.eigvalsh(rows @ rows.T)[-1]
+
+        # ptr < 2*m <= dim, so Z.T @ Z always has a null space.
+        return {
+            "ztz_condition_number": float("inf"),
+            "regularized_ztz_condition_number": 1.0 + largest.item() / self.alpha.item(),
+        }
+
+    @torch.no_grad()
+    def solve(self, g: torch.Tensor, cholesky: bool = True, compute_condition_numbers: bool = False):
         start_solve = time.perf_counter()
 
         if g.ndim != 1 or g.shape[0] != self.dim:
@@ -218,6 +219,14 @@ class CBSCFD:
         out = (g - v) / self.alpha
 
         self.solve_time += time.perf_counter() - start_solve
+
+        if compute_condition_numbers:
+            start = time.perf_counter()
+            self.condition_numbers = self._condition_numbers(Z)
+            self.condition_time += time.perf_counter() - start
+        else:
+            self.condition_numbers = None
+
         return out
 
     @property
@@ -230,6 +239,7 @@ class CBSCFD:
         svd_fraction = self.svd_time / self.extend_time if self.extend_time > 0 else 0.0
 
         return {
+            **(self.condition_numbers or {}),
             "rows_processed": self.rows_processed,
             "iteration_count": self.iteration_count,
             "extend_count": self.extend_count,

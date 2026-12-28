@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 from typing import Literal
 from tqdm import tqdm
@@ -8,9 +9,27 @@ from torch import nn
 
 from src.algorithms.approximations import CBSCFD
 from src.utils.policies import Policy
-from src.utils.resources import RAM, RecordTime
+from src.utils.resources import ResourceMonitor
 from src.utils.torch import flat_grad, num_params, assign_flat_gradients, to_device
 from src.utils.trajectories import discount_weights
+
+
+OPTIMIZERS = {
+    "adam": torch.optim.Adam,
+    "sgd": torch.optim.SGD,
+    "adamw": torch.optim.AdamW,
+    "rmsprop": torch.optim.RMSprop,
+}
+
+
+class _PolicyLogProb(nn.Module):
+    def __init__(self, policy):
+        super().__init__()
+        self.policy = policy
+
+    def forward(self, state, action):
+        log_prob = getattr(self.policy, "log_prob_for_vmap", self.policy.log_prob)
+        return log_prob(state.unsqueeze(0), action.unsqueeze(0)).reshape(())
 
 
 class FisherNHD:
@@ -23,19 +42,22 @@ class FisherNHD:
         beta: float,
         lr: float,
         fisher_reg: float,
+        optimizer: str = "sgd",
         max_grad_norm: float | None = None,
         scheduler_gamma: float = 1.0,
         implementation: Literal["streaming", "materialized"] = "streaming",
-        mode: Literal["explicit", "cg", "sketch"] = "explicit",
+        mode: Literal["explicit", "cg", "sketch", "identity"] = "explicit",
         cg_max_iters: int | None = None,
         cg_tol: float | None = None,
         sketch_size: int | None = None,
         sketch_decomposition: Literal["svd", "qr_svd"] = "svd",
         fisher_batch_size: int = 256,
+        use_baseline: bool = True,
+        use_vmap: bool = True,
     ):
 
-        if mode not in {"explicit", "cg", "sketch"}:
-            raise ValueError(f"Unknown Fisher solve mode: {mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
+        if mode not in {"explicit", "cg", "sketch", "identity"}:
+            raise ValueError(f"Unknown Fisher solve mode: {mode}. Expected explicit, cg, sketch or identity.")
 
         if mode == "cg":
             if cg_max_iters is None or cg_max_iters <= 0:
@@ -68,6 +90,9 @@ class FisherNHD:
 
         if implementation not in {"streaming", "materialized"}:
             raise ValueError(f"Unknown Fisher implementation: {implementation}. Expected one of {'streaming', 'materialized'}.")
+
+        if not isinstance(optimizer, str) or optimizer.lower() not in OPTIMIZERS:
+            raise ValueError(f"Unknown reward optimizer {optimizer!r}. Expected one of {list(OPTIMIZERS)}.")
         
         self.reward = reward
         self.policy = policy
@@ -84,12 +109,17 @@ class FisherNHD:
         self.sketch_size = sketch_size
         self.sketch_decomposition = sketch_decomposition
         self.fisher_batch_size = fisher_batch_size
+        self.use_baseline = use_baseline
+        self.use_vmap = use_vmap
 
-        self.optimizer = torch.optim.SGD(self.reward.parameters(), lr=lr)
+        self.optimizer = OPTIMIZERS[optimizer.lower()](self.reward.parameters(), lr=lr)
         self.scheduler = torch.optim.lr_scheduler.ExponentialLR(self.optimizer, scheduler_gamma)
 
         self.raw_grad_norm = 0.0
         self.clipped_grad_norm = 0.0
+
+        self.condition_numbers: dict[str, float | bool] = {}
+        self.condition_time = 0.0
 
         # Hypergradient profiling
         self.hypergradient_time = 0.0
@@ -169,6 +199,9 @@ class FisherNHD:
         return num_params(self.policy)
 
     def _update_sketch_profiling(self, sketch: CBSCFD) -> None:
+        if sketch.condition_numbers is not None:
+            self.condition_numbers.update(sketch.condition_numbers)
+            self.condition_time += sketch.condition_time
         stats = sketch.profiling
 
         self.sketch_rows_processed = stats["rows_processed"]
@@ -269,24 +302,35 @@ class FisherNHD:
 
         return torch.cat(rows, dim=0)
 
-    def _grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        T = states.size(0)
+    def _grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor, use_vmap: bool | None = None) -> torch.Tensor:
+        """
+        Per-transition scores in policy.parameters() order, shape (T, policy_dim)
+        """
+        if use_vmap is None:
+            use_vmap = self.use_vmap
 
-        log_pi_a_s = self.policy.log_prob(states, actions)  # (T,)
-        grad_outputs = torch.eye(T, dtype=log_pi_a_s.dtype, device=self.device)  # (T, T)
+        if not use_vmap:
+            log_pi_a_s = self.policy.log_prob(states, actions)
+            grad_outputs = torch.eye(states.size(0), dtype=log_pi_a_s.dtype, device=log_pi_a_s.device)
+            grads = torch.autograd.grad(
+                log_pi_a_s,
+                self.policy.parameters(),
+                grad_outputs=grad_outputs,
+                is_grads_batched=True,
+            )
+            return flat_grad(grads, flat_dim=1).detach()
 
-        grads = torch.autograd.grad(
-            log_pi_a_s,
-            self.policy.parameters(),
-            grad_outputs=grad_outputs,
-            is_grads_batched=True,
-            retain_graph=False,
-            create_graph=False,
-        )
-        grads = flat_grad(grads, flat_dim=1).detach()  # (T, policy_dim)
+        module = _PolicyLogProb(self.policy)
+        params = {name: p.detach() for name, p in module.named_parameters()}
+        buffers = dict(module.named_buffers())
 
-        return grads
-    
+        def log_prob_single(params, state, action):
+            return torch.func.functional_call(module, (params, buffers), (state, action))
+
+        grad_one = torch.func.grad(log_prob_single)
+        grads = torch.func.vmap(grad_one, in_dims=(None, 0, 0))(params, states.detach(), actions.detach())
+        return flat_grad(grads.values(), flat_dim=1).detach()
+
     def _jvp_grad_log_pi_a_s(self, states: torch.Tensor, actions: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """
         Compute J @ v, where J = d(log_pi_a_s)/d(theta), (T, policy_dim)
@@ -299,11 +343,11 @@ class FisherNHD:
         jv = torch.autograd.grad(dot, u)[0]
         return jv.detach()
 
-    def _fisher_vector_product(self, trajs, v: torch.Tensor, verbose: bool = True) -> torch.Tensor:
+    def _fisher_vector_product(self, trajs, v: torch.Tensor, verbose: bool = True, regularized: bool = True) -> torch.Tensor:
         v = v.detach()
 
         with torch.no_grad():
-            out = self.fisher_reg * v.clone()
+            out = self.fisher_reg * v if regularized else torch.zeros_like(v)
 
         states_buffer = []
         actions_buffer = []
@@ -384,6 +428,68 @@ class FisherNHD:
 
         return out
 
+    @staticmethod
+    def _power_iteration(matvec, v, max_iters, tol, *, shift=None) -> tuple[float, bool]:
+        """Iterate on F or shift*I - F, always returning the Rayleigh quotient of F."""
+        v = v / v.norm()
+        for _ in range(max_iters):
+            Fv = matvec(v)
+            value = v.dot(Fv)
+            if not torch.isfinite(value):
+                raise FloatingPointError("Non-finite Fisher Rayleigh quotient.")
+            residual = (Fv - value * v).norm()
+            scale = value.abs() if shift is None else shift
+            if residual <= tol * value.abs() + torch.finfo(v.dtype).eps * scale:
+                return max(value.item(), 0.0), True
+            w = Fv if shift is None else shift * v - Fv
+            v = w / w.norm()
+        return max(value.item(), 0.0), False
+
+    def _fisher_condition_numbers(self, matvec, n_rows, reference, max_iters, tol) -> dict[str, float | bool]:
+        if n_rows == 0 or max_iters <= 0 or not 0 < tol < 1:
+            raise ValueError("Expected nonempty scores, max_iters > 0 and 0 < tol < 1.")
+
+        generator = torch.Generator(device=reference.device).manual_seed(0)
+
+        def random_vector():
+            return torch.randn(self.policy_num_params, dtype=reference.dtype, device=reference.device, generator=generator)
+
+        largest, converged = self._power_iteration(matvec, random_vector(), max_iters, tol)
+        smallest = 0.0
+        # D.T @ D is singular whenever D has fewer rows than columns.
+        if n_rows >= self.policy_num_params and largest > 0:
+            smallest, min_converged = self._power_iteration(
+                matvec, random_vector(), max_iters, tol, shift=1.05 * largest,
+            )
+            converged = converged and min_converged
+            if smallest <= torch.finfo(reference.dtype).eps * largest:
+                smallest = 0.0
+
+        reg = self.fisher_reg
+        return {
+            "fisher_lambda_max": largest,
+            "fisher_lambda_min": smallest,
+            "fisher_condition_number": largest / smallest if smallest else float("inf"),
+            "regularized_fisher_condition_number": (largest + reg) / (smallest + reg) if smallest + reg else float("inf"),
+            "converged": converged,
+        }
+
+    def fisher_condition_numbers_streaming(self, trajs, max_iters: int = 100, tol: float = 1e-5):
+        """Estimate conditioning without forming D. Each iteration makes one pass over trajs."""
+        def matvec(v):
+            with torch.enable_grad():
+                return self._fisher_vector_product(trajs, v, verbose=False, regularized=False)
+
+        n_rows = sum(len(traj["states"]) for traj in trajs)
+        return self._fisher_condition_numbers(matvec, n_rows, next(self.policy.parameters()), max_iters, tol)
+
+    @torch.no_grad()
+    def fisher_condition_numbers_materialized(self, D: torch.Tensor, max_iters: int = 100, tol: float = 1e-5):
+        """Reuse weighted score rows D without forming F. Check converged before using estimates."""
+        if D.ndim != 2 or D.shape[1] != self.policy_num_params:
+            raise ValueError(f"Expected D with shape (n, {self.policy_num_params}).")
+        return self._fisher_condition_numbers(lambda v: D.T @ (D @ v), D.shape[0], D, max_iters, tol)
+
     def explicit_fisher(self, trajs, verbose: bool = True) -> torch.Tensor:
         F = torch.zeros(self.policy_num_params, self.policy_num_params, dtype=torch.float32, device=self.device)
 
@@ -433,7 +539,22 @@ class FisherNHD:
 
         return F
 
-    def d_inner_d_cross_vec_product(self, trajs, v: torch.Tensor, verbose: bool = True) -> torch.Tensor:
+    def _centered_prefixes(self, trajs, v: torch.Tensor) -> torch.Tensor:
+        n = len(trajs)
+        if n < 2:
+            raise ValueError("The baseline requires at least two agent trajectories.")
+
+        increments = []
+        for traj in trajs:
+            states = to_device(traj["states"], self.device)
+            actions = to_device(traj["actions"], self.device)
+            increments.append(self._jvp_grad_log_pi_a_s(states, actions, v))
+        
+        prefixes = torch.nn.utils.rnn.pad_sequence(increments, batch_first=True).cumsum(dim=1)
+        prefixes = n / (n - 1) * (prefixes - prefixes.mean(dim=0, keepdim=True)) # (N, T)
+        return prefixes
+
+    def d_inner_d_cross_vec_product(self, trajs, v: torch.Tensor, use_baseline: bool = False, verbose: bool = True) -> torch.Tensor:
         """
         Compute (d_L_inner / d_phi d_theta) @ v
         without forming the mixed-derivative matrix.
@@ -444,14 +565,23 @@ class FisherNHD:
 
         out = torch.zeros(self.reward_num_params, dtype=torch.float32, device=self.device)
 
-        for traj in tqdm(trajs, desc="Cross vec product", leave=False, disable=not verbose):
+        if use_baseline:
+            prefixes = self._centered_prefixes(trajs, v)
+        else:
+            prefixes = None
+
+        for i, traj in enumerate(tqdm(trajs, desc="Cross vec product", leave=False, disable=not verbose)):
             states = to_device(traj["states"], self.device)
             actions = to_device(traj["actions"], self.device)
             T = states.size(0)
             weights = discount_weights(T, self.gamma, self.device, torch.float32)
 
-            jv = self._jvp_grad_log_pi_a_s(states, actions, v).detach()
-            prefix_sum_jv = torch.cumsum(jv, dim=0)
+            if use_baseline:
+                prefix_sum_jv = prefixes[i, :T]
+            else:
+                jv = self._jvp_grad_log_pi_a_s(states, actions, v).detach()
+                prefix_sum_jv = torch.cumsum(jv, dim=0)
+
             rewards = self.reward(states, actions) # (T,)
 
             scalar = torch.sum(rewards * weights * prefix_sum_jv)
@@ -529,7 +659,7 @@ class FisherNHD:
 
         return x
 
-    def fisher_solve_sketch_streaming(self, agent_trajs, g: torch.Tensor, sketch_size: int, verbose: bool = True) -> torch.Tensor:
+    def fisher_solve_sketch_streaming(self, agent_trajs, g: torch.Tensor, sketch_size: int, compute_condition_numbers: bool = False, verbose: bool = True) -> torch.Tensor:
         sketch = CBSCFD(dim=self.policy_num_params, m=sketch_size, reg=self.fisher_reg, dtype=torch.float32, decomposition=self.sketch_decomposition)
 
         states_buffer = []
@@ -580,7 +710,7 @@ class FisherNHD:
         if buffer_size > 0:
             flush()
 
-        out = sketch.solve(g)
+        out = sketch.solve(g, compute_condition_numbers=compute_condition_numbers)
         self._update_sketch_profiling(sketch)
         return out
 
@@ -644,30 +774,38 @@ class FisherNHD:
         return x
 
     @torch.no_grad()
-    def fisher_solve_sketch_materialized(self, D: torch.Tensor, g: torch.Tensor, sketch_size: int) -> torch.Tensor:
+    def fisher_solve_sketch_materialized(self, D: torch.Tensor, g: torch.Tensor, sketch_size: int, compute_condition_numbers: bool = False) -> torch.Tensor:
         sketch = CBSCFD(dim=self.policy_num_params, m=sketch_size, reg=self.fisher_reg, dtype=D.dtype, decomposition=self.sketch_decomposition)
         sketch.extend(D)
-        out = sketch.solve(g)
+        out = sketch.solve(g, compute_condition_numbers=compute_condition_numbers)
 
         self._update_sketch_profiling(sketch)
         return out
 
-    def hypergradient(self, expert_trajs, agent_trajs, implementation: Literal["streaming", "materialized"]):
-        # 1. Outer gradient
-        with RAM() as ram:
-            with RecordTime() as timer:
-                d_outer_d_policy = self.d_outer_d_policy(expert_trajs)
+    def hypergradient(self, expert_trajs, agent_trajs, implementation: Literal["streaming", "materialized"], compute_condition_numbers: bool = False):
+        self.condition_numbers = {}
+        self.condition_time = 0.0
 
-        self.outer_grad_time = timer.elapsed
-        self.outer_grad_start_rss_mb = ram.metrics["start_rss_mb"]
-        self.outer_grad_peak_rss_mb = ram.metrics["peak_rss_mb"]
-        self.outer_grad_end_rss_mb = ram.metrics["end_rss_mb"]
-        self.outer_grad_peak_rss_increase_mb = ram.metrics["peak_rss_increase_mb"]
-        self.outer_grad_retained_rss_mb = ram.metrics["retained_rss_mb"]
-        self.outer_grad_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
+        # 1. Outer gradient
+        with ResourceMonitor() as monitor:
+            d_outer_d_policy = self.d_outer_d_policy(expert_trajs)
+
+        self.outer_grad_time = monitor.elapsed
+        self.outer_grad_start_rss_mb = monitor.metrics["start_rss_mb"]
+        self.outer_grad_peak_rss_mb = monitor.metrics["peak_rss_mb"]
+        self.outer_grad_end_rss_mb = monitor.metrics["end_rss_mb"]
+        self.outer_grad_peak_rss_increase_mb = monitor.metrics["peak_rss_increase_mb"]
+        self.outer_grad_retained_rss_mb = monitor.metrics["retained_rss_mb"]
+        self.outer_grad_released_from_peak_mb = monitor.metrics["released_from_peak_mb"]
 
         # 2. Inverse-Fisher-vector product
-        if implementation == "materialized":
+        fisher_condition_time = 0.0
+
+        if self.mode == "identity":
+            with ResourceMonitor() as monitor:
+                fisher_inv_d_outer_d_policy = d_outer_d_policy
+
+        elif implementation == "materialized":
             D = self._weighted_score_matrix(agent_trajs)
 
             # # HARDCODE
@@ -690,69 +828,76 @@ class FisherNHD:
             #     raise SystemExit(0)
 
             try:
-                with RAM() as ram:
-                    with RecordTime() as timer:
-                        if self.mode == "explicit":
-                            fisher_inv_d_outer_d_policy = self.fisher_solve_explicit_fisher_materialized(D, d_outer_d_policy)
-                        elif self.mode == "cg":
-                            fisher_inv_d_outer_d_policy = self.fisher_solve_cg_materialized(D, d_outer_d_policy, self.cg_max_iters, self.cg_tol)
-                        elif self.mode == "sketch":
-                            fisher_inv_d_outer_d_policy = self.fisher_solve_sketch_materialized(D, d_outer_d_policy, self.sketch_size)
-                        else:
-                            raise ValueError(f"Unknown Fisher solve mode: {self.mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
+                if compute_condition_numbers:
+                    start = time.perf_counter()
+                    self.condition_numbers = self.fisher_condition_numbers_materialized(D)
+                    fisher_condition_time = time.perf_counter() - start
+                with ResourceMonitor() as monitor:
+                    if self.mode == "explicit":
+                        fisher_inv_d_outer_d_policy = self.fisher_solve_explicit_fisher_materialized(D, d_outer_d_policy)
+                    elif self.mode == "cg":
+                        fisher_inv_d_outer_d_policy = self.fisher_solve_cg_materialized(D, d_outer_d_policy, self.cg_max_iters, self.cg_tol)
+                    elif self.mode == "sketch":
+                        fisher_inv_d_outer_d_policy = self.fisher_solve_sketch_materialized(D, d_outer_d_policy, self.sketch_size, compute_condition_numbers)
+                    else:
+                        raise ValueError(f"Unknown Fisher solve mode: {self.mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
             finally:
                 del D
 
         elif implementation == "streaming":
-            with RAM() as ram:
-                with RecordTime() as timer:
-                    if self.mode == "explicit":
-                        fisher_inv_d_outer_d_policy = self.fisher_solve_explicit_fisher_streaming(agent_trajs, d_outer_d_policy)
-                    elif self.mode == "cg":
-                        fisher_inv_d_outer_d_policy = self.fisher_solve_cg_streaming(agent_trajs, d_outer_d_policy, self.cg_max_iters, self.cg_tol)
-                    elif self.mode == "sketch":
-                        fisher_inv_d_outer_d_policy = self.fisher_solve_sketch_streaming(agent_trajs, d_outer_d_policy, self.sketch_size)
-                    else:
-                        raise ValueError(f"Unknown Fisher solve mode: {self.mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
+            if compute_condition_numbers:
+                start = time.perf_counter()
+                self.condition_numbers = self.fisher_condition_numbers_streaming(agent_trajs)
+                fisher_condition_time = time.perf_counter() - start
+
+            with ResourceMonitor() as monitor:
+                if self.mode == "explicit":
+                    fisher_inv_d_outer_d_policy = self.fisher_solve_explicit_fisher_streaming(agent_trajs, d_outer_d_policy)
+                elif self.mode == "cg":
+                    fisher_inv_d_outer_d_policy = self.fisher_solve_cg_streaming(agent_trajs, d_outer_d_policy, self.cg_max_iters, self.cg_tol)
+                elif self.mode == "sketch":
+                    fisher_inv_d_outer_d_policy = self.fisher_solve_sketch_streaming(agent_trajs, d_outer_d_policy, self.sketch_size, compute_condition_numbers)
+                else:
+                    raise ValueError(f"Unknown Fisher solve mode: {self.mode}. Expected one of {'explicit', 'cg', 'sketch'}.")
 
         else:
             raise ValueError(f"Unknown Fisher implementation: {implementation}. Expected one of {'streaming', 'materialized'}.")
 
-        self.fisher_solve_time = timer.elapsed
-        self.fisher_solve_start_rss_mb = ram.metrics["start_rss_mb"]
-        self.fisher_solve_peak_rss_mb = ram.metrics["peak_rss_mb"]
-        self.fisher_solve_end_rss_mb = ram.metrics["end_rss_mb"]
-        self.fisher_solve_peak_rss_increase_mb = ram.metrics["peak_rss_increase_mb"]
-        self.fisher_solve_retained_rss_mb = ram.metrics["retained_rss_mb"]
-        self.fisher_solve_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
+        # Only the sketch diagnostic runs inside the solve monitor.
+        self.fisher_solve_time = monitor.elapsed - self.condition_time
+        self.condition_time += fisher_condition_time
+        self.fisher_solve_start_rss_mb = monitor.metrics["start_rss_mb"]
+        self.fisher_solve_peak_rss_mb = monitor.metrics["peak_rss_mb"]
+        self.fisher_solve_end_rss_mb = monitor.metrics["end_rss_mb"]
+        self.fisher_solve_peak_rss_increase_mb = monitor.metrics["peak_rss_increase_mb"]
+        self.fisher_solve_retained_rss_mb = monitor.metrics["retained_rss_mb"]
+        self.fisher_solve_released_from_peak_mb = monitor.metrics["released_from_peak_mb"]
         
         # 3. Cross product
-        with RAM() as ram:
-            with RecordTime() as timer:
-                hypergradient = -self.d_inner_d_cross_vec_product(agent_trajs, fisher_inv_d_outer_d_policy)
+        with ResourceMonitor() as monitor:
+            hypergradient = -self.d_inner_d_cross_vec_product(agent_trajs, fisher_inv_d_outer_d_policy, self.use_baseline)
 
-        self.cross_product_time = timer.elapsed
-        self.cross_product_start_rss_mb = ram.metrics["start_rss_mb"]
-        self.cross_product_peak_rss_mb = ram.metrics["peak_rss_mb"]
-        self.cross_product_end_rss_mb = ram.metrics["end_rss_mb"]
-        self.cross_product_peak_rss_increase_mb = ram.metrics["peak_rss_increase_mb"]
-        self.cross_product_retained_rss_mb = ram.metrics["retained_rss_mb"]
-        self.cross_product_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
+        self.cross_product_time = monitor.elapsed
+        self.cross_product_start_rss_mb = monitor.metrics["start_rss_mb"]
+        self.cross_product_peak_rss_mb = monitor.metrics["peak_rss_mb"]
+        self.cross_product_end_rss_mb = monitor.metrics["end_rss_mb"]
+        self.cross_product_peak_rss_increase_mb = monitor.metrics["peak_rss_increase_mb"]
+        self.cross_product_retained_rss_mb = monitor.metrics["retained_rss_mb"]
+        self.cross_product_released_from_peak_mb = monitor.metrics["released_from_peak_mb"]
 
         return hypergradient
 
-    def step(self, expert_trajs, agent_trajs) -> torch.Tensor:
-        with RAM() as ram:
-            with RecordTime() as timer:
-                hypergradient = self.hypergradient(expert_trajs, agent_trajs, self.implementation)
+    def step(self, expert_trajs, agent_trajs, compute_condition_numbers: bool = False) -> torch.Tensor:
+        with ResourceMonitor() as monitor:
+            hypergradient = self.hypergradient(expert_trajs, agent_trajs, self.implementation, compute_condition_numbers)
 
-        self.hypergradient_time = timer.elapsed
-        self.hypergradient_start_rss_mb = ram.metrics["start_rss_mb"]
-        self.hypergradient_peak_rss_mb = ram.metrics["peak_rss_mb"]
-        self.hypergradient_end_rss_mb = ram.metrics["end_rss_mb"]
-        self.hypergradient_peak_rss_increase_mb = ram.metrics["peak_rss_increase_mb"]
-        self.hypergradient_retained_rss_mb = ram.metrics["retained_rss_mb"]
-        self.hypergradient_released_from_peak_mb = ram.metrics["released_from_peak_mb"]
+        self.hypergradient_time = monitor.elapsed - self.condition_time
+        self.hypergradient_start_rss_mb = monitor.metrics["start_rss_mb"]
+        self.hypergradient_peak_rss_mb = monitor.metrics["peak_rss_mb"]
+        self.hypergradient_end_rss_mb = monitor.metrics["end_rss_mb"]
+        self.hypergradient_peak_rss_increase_mb = monitor.metrics["peak_rss_increase_mb"]
+        self.hypergradient_retained_rss_mb = monitor.metrics["retained_rss_mb"]
+        self.hypergradient_released_from_peak_mb = monitor.metrics["released_from_peak_mb"]
 
         if not torch.isfinite(hypergradient).all():
             raise FloatingPointError("FisherNHD gradient contains NaN or Inf.")
@@ -790,16 +935,16 @@ class FisherNHD:
             log_probs = self.policy.log_prob(states, actions)
             rewards = self.reward(states, actions).detach()
 
-            if self.beta > 0:
-                with torch.no_grad():
-                    old_log_probs = policy_old.log_prob(states, actions)
-            else:
-                old_log_probs = torch.zeros_like(log_probs)
-
             T = log_probs.numel()
             weights = discount_weights(T, self.gamma, self.device, log_probs.dtype)
 
-            per_step_loss = weights * ((self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards)
+            if self.beta > 0:
+                with torch.no_grad():
+                    old_log_probs = policy_old.log_prob(states, actions)
+                per_step_loss = weights * ((self.alpha + self.beta) * log_probs.detach() - self.beta * old_log_probs - rewards)
+            else:
+                per_step_loss = weights * (self.alpha * log_probs.detach() - rewards)
+
             tail_losses = torch.flip(torch.cumsum(torch.flip(per_step_loss, dims=[0]), dim=0), dims=[0]).detach()
 
             score_term = torch.autograd.grad(

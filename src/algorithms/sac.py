@@ -173,21 +173,11 @@ class SAC:
 
         self.global_gradient_update_step = 0
 
-    def reset_optimizers(self):
-        self.policy_optimizer.zero_grad()
-        self.critic_optimizer.zero_grad()
-
-        self.policy_optimizer.state.clear()
-        self.critic_optimizer.state.clear()
-        self.global_gradient_update_step = 0
-
-    def reset_policy(self):
+    def reset_actor(self):
         if not hasattr(self.policy, "reset_parameters"):
             raise TypeError("Policy must implement reset_parameters().")
 
         self.policy.reset_parameters()
-        self.policy_optimizer.zero_grad()
-        self.policy_optimizer.state.clear()
 
     def reset_critics(self):
         self.q1.reset_parameters()
@@ -196,12 +186,20 @@ class SAC:
         self.q1_target.load_state_dict(self.q1.state_dict())
         self.q2_target.load_state_dict(self.q2.state_dict())
 
-        self.critic_optimizer.zero_grad()
-        self.critic_optimizer.state.clear()
-        self.global_gradient_update_step = 0
-
     def reset_replay_buffer(self):
         self.replay_buffer.reset()
+
+    def reset_actor_optimizer(self):
+        self.policy_optimizer.state.clear()
+        self.policy_optimizer.zero_grad()
+
+    def reset_critic_optimizer(self):
+        self.critic_optimizer.state.clear()
+        self.critic_optimizer.zero_grad()
+
+    def reset_optimizers(self):
+        self.reset_actor_optimizer()
+        self.reset_critic_optimizer()
 
     def collect_random_rollout(self, env: Environment, n_steps: int):
         state = env.reset()
@@ -220,12 +218,10 @@ class SAC:
     @torch.no_grad()
     def soft_update(self):
         for tp, p in zip(self.q1_target.parameters(), self.q1.parameters()):
-            tp.mul_(1.0 - self.tau)
-            tp.add_(self.tau * p)
+            tp.lerp_(p, self.tau)
 
         for tp, p in zip(self.q2_target.parameters(), self.q2.parameters()):
-            tp.mul_(1.0 - self.tau)
-            tp.add_(self.tau * p)
+            tp.lerp_(p, self.tau)
 
     def optimize(
         self,
@@ -241,6 +237,9 @@ class SAC:
         validate_fn=None,
         validate_every: int = 1000,
     ):
+        if self.beta > 0 and policy_old is None:
+            raise ValueError("policy_old is required when beta > 0.")
+
         state = train_env.reset()
 
         set_optimizer_lr(self.policy_optimizer, actor_lr)
@@ -267,15 +266,17 @@ class SAC:
                 with torch.no_grad():
                     next_actions, next_log_probs = self.policy.sample(next_states, return_log_probs=True)
 
-                    if policy_old is not None and self.beta > 0:
-                        next_old_log_probs = policy_old.log_prob(next_states, next_actions)
-                    else:
-                        next_old_log_probs = torch.zeros_like(next_log_probs)
-
                     next_q1 = self.q1_target(next_states, next_actions)
                     next_q2 = self.q2_target(next_states, next_actions)
                     next_q = torch.min(next_q1, next_q2)
-                    target_q = rewards + self.gamma * (1.0 - terminateds) * (next_q - (self.alpha + self.beta) * next_log_probs + self.beta * next_old_log_probs)
+
+                    if self.beta > 0:
+                        next_old_log_probs = policy_old.log_prob(next_states, next_actions)
+                        next_q = next_q - (self.alpha + self.beta) * next_log_probs + self.beta * next_old_log_probs
+                    else:
+                        next_q = next_q - self.alpha * next_log_probs
+
+                    target_q = rewards + self.gamma * (1.0 - terminateds) * next_q
 
                 current_q1 = self.q1(states, actions)
                 current_q2 = self.q2(states, actions)
@@ -294,19 +295,18 @@ class SAC:
                 # ACTOR
                 new_actions, log_probs = self.policy.sample(states, return_log_probs=True)
 
-                if policy_old is not None and self.beta > 0:
-                    old_log_probs = policy_old.log_prob(states, new_actions)
-                else:
-                    old_log_probs = torch.zeros_like(log_probs)
-
                 q1 = self.q1(states, new_actions)
                 q2 = self.q2(states, new_actions)
                 q = torch.min(q1, q2)
 
-                policy_loss = torch.mean((self.alpha + self.beta) * log_probs - self.beta * old_log_probs - q)
+                if self.beta > 0:
+                    old_log_probs = policy_old.log_prob(states, new_actions)
+                    actor_loss = torch.mean((self.alpha + self.beta) * log_probs - self.beta * old_log_probs - q)
+                else:
+                    actor_loss = torch.mean(self.alpha * log_probs - q)
 
                 self.policy_optimizer.zero_grad()
-                torch.autograd.backward(policy_loss, inputs=self.policy_params)
+                torch.autograd.backward(actor_loss, inputs=self.policy_params)
                 if max_grad_norm is not None:
                     torch.nn.utils.clip_grad_norm_(self.policy_params, max_grad_norm)
                 self.policy_optimizer.step()

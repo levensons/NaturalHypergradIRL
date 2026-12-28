@@ -137,12 +137,11 @@ def inner_loss(policy, reward, trajs, gamma: float, alpha: float, beta: float = 
 
         if beta > 0:
             old_log_probs = policy_old.log_prob(states, actions)
+            per_step_loss = (alpha + beta) * log_probs - beta * old_log_probs - rewards
         else:
-            old_log_probs = torch.zeros_like(log_probs)
-        
-        weights = discount_weights(T, gamma, device, states.dtype)
+            per_step_loss = alpha * log_probs - rewards
 
-        per_step_loss = (alpha + beta) * log_probs - beta * old_log_probs - rewards
+        weights = discount_weights(T, gamma, device, states.dtype)
         loss += (weights * per_step_loss).sum().item()
 
     return loss / len(trajs)

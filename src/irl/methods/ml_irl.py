@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from types import ModuleType
 
@@ -9,24 +8,18 @@ import torch
 from src.algorithms.ml_irl import MLIRL
 from src.evaluation.metrics import inner_loss, learned_reward_stats, outer_loss, policy_nll, rank_corr
 from src.irl.builders import SUPPORTED_AGENTS, build_agent, build_arch
-from src.utils.checkpoint import save_checkpoint
+from src.utils.checkpoint import IRLCheckpoints
 from src.utils.data import load_trajectories
-from src.utils.resources import RAM, RecordTime
+from src.utils.resources import ResourceMonitor
 from src.utils.seeding import set_random_seed
 from src.utils.torch import num_params
 from src.utils.trajectories import collect_trajectories, mean_trajectory_length, mean_trajectory_return
 
 
-def train_ml_irl(
-    config: dict,
-    env_builders: ModuleType,
-    checkpoint_path: str | Path,
-    log_every: int,
-    logger,
-) -> None:
+def train_ml_irl(config: dict, env_builders: ModuleType, checkpoint_path: str | Path, log_every: int, logger) -> None:
 
     def log_memory_snapshot(tag: str) -> None:
-        memory = RAM.current()
+        memory = ResourceMonitor.current()
         logger.info(
             f"Memory snapshot | {tag}: "
             f"RSS={memory['rss_mb']:.2f} MB | "
@@ -121,47 +114,32 @@ def train_ml_irl(
         train_env.custom_reward_fn = current_reward_fn
 
         if agent_type == "sac":
-            agent.replay_buffer.recalc_rewards(current_reward_fn)
+            reset_cfg = inner_cfg["reset"]
 
-            reset_mode = os.getenv("SAC_RESET_MODE", "policy_critics")
+            if outer_step > 0:
+                reset_actor = reset_cfg["actor"]
+                reset_critics = reset_cfg["critics"]
+                reset_buffer = reset_cfg["replay_buffer"]
+                reset_actor_optimizer = reset_cfg["actor_optimizer"]
+                reset_critic_optimizer = reset_cfg["critic_optimizer"]
 
-            if reset_mode == "nothing":
-                agent.reset_optimizers()
+                if reset_actor:
+                    agent.reset_actor()
 
-            elif reset_mode == "policy":
-                agent.reset_policy()
-                agent.reset_optimizers()
+                if reset_critics:
+                    agent.reset_critics()
 
-            elif reset_mode == "critics":
-                agent.reset_critics()
-                agent.reset_optimizers()
+                if reset_buffer:
+                    agent.reset_replay_buffer()
 
-            elif reset_mode == "replay_buffer":
-                agent.replay_buffer.reset()
+                if reset_actor or reset_actor_optimizer:
+                    agent.reset_actor_optimizer()
 
-            elif reset_mode == "critics_replay_buffer":
-                agent.reset_critics()
-                agent.reset_optimizers()
-                agent.replay_buffer.reset()
+                if reset_critics or reset_critic_optimizer:
+                    agent.reset_critic_optimizer()
 
-            elif reset_mode == "policy_critics":
-                agent.reset_policy()
-                agent.reset_critics()
-                agent.reset_optimizers()
-
-            elif reset_mode == "policy_replay_buffer":
-                agent.reset_policy()
-                agent.reset_optimizers()
-                agent.replay_buffer.reset()
-
-            elif reset_mode == "policy_critics_replay_buffer":
-                agent.reset_policy()
-                agent.reset_critics()
-                agent.reset_optimizers()
-                agent.replay_buffer.reset()
-
-            else:
-                raise ValueError(f"Unknown SAC_RESET_MODE: {reset_mode}")
+            if outer_step == 0 or not reset_cfg["replay_buffer"]:
+                agent.replay_buffer.recalc_rewards(current_reward_fn)
 
         elif agent_type == "reinforce":
             agent.reset_policy()
@@ -222,9 +200,7 @@ def train_ml_irl(
                 validate_every=int(inner_cfg["validate_every"]),
             )
 
-    best_checkpoint_path = Path(checkpoint_path)
-    best_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    best_l_outer = float("inf")
+    checkpoints = IRLCheckpoints(checkpoint_path)
 
     arch = build_arch(
         env=env,
@@ -250,12 +226,15 @@ def train_ml_irl(
     )
 
     mlflow.log_params({f"inner/{key}": "None" if value is None else value for key, value in inner_params.items()})
+    if agent_type == "sac":
+        reset_cfg = inner_cfg["reset"]
+        mlflow.log_params({f"inner/reset/{key}": value for key, value in reset_cfg.items()})
     mlflow.log_params({f"arch/{key}": value for key, value in arch.items() if not isinstance(value, (list, dict))})
 
     log_memory_snapshot("before training")
 
-    ram_monitor = RAM()
-    ram_monitor.start()
+    training_monitor = ResourceMonitor()
+    training_monitor.start()
 
     total_optimization_time = 0.0
 
@@ -280,9 +259,7 @@ def train_ml_irl(
     gradient_released_from_peak = []
 
     def log_and_checkpoint(outer_step: int, agent_trajs) -> None:
-        nonlocal best_l_outer
-
-        ram_metrics = ram_monitor.snapshot()
+        ram_metrics = training_monitor.snapshot()
 
         l_outer_value = float(outer_loss(policy, expert_valid_trajs, agent.gamma))
         l_inner_value = float(inner_loss(policy, reward, agent_trajs, agent.gamma, agent.alpha))
@@ -313,17 +290,14 @@ def train_ml_irl(
         clipped_grad_norm = float(reward_stats["reward_grad_clipped"])
         lr_reward = float(outer_optimizer.lr)
 
-        if l_outer_value < best_l_outer:
-            best_l_outer = l_outer_value
-
-            save_checkpoint(
-                path=best_checkpoint_path,
-                policy=policy,
-                reward=reward,
-                arch=arch,
-                outer_step=outer_step,
-                best_l_outer=best_l_outer,
-            )
+        checkpoints.update(
+            policy=policy,
+            reward=reward,
+            arch=arch,
+            outer_step=outer_step,
+            outer_loss=l_outer_value,
+            policy_nll=policy_nll_value,
+        )
 
         if outer_step % log_every != 0:
             return
@@ -383,79 +357,77 @@ def train_ml_irl(
 
     try:
         for outer_step in range(0, n_outer_steps + 1):
-            with RAM() as ram:
-                with RecordTime() as timer:
-                    inner_optimize(outer_step)
+            with ResourceMonitor() as monitor:
+                inner_optimize(outer_step)
 
-            total_optimization_time += timer.elapsed
+            total_optimization_time += monitor.elapsed
 
-            inner_step_times.append(timer.elapsed)
-            inner_step_peak_rss.append(ram.metrics["peak_rss_mb"])
-            inner_step_peak_rss_increase.append(ram.metrics["peak_rss_increase_mb"])
-            inner_step_retained_rss.append(ram.metrics["retained_rss_mb"])
-            inner_step_released_from_peak.append(ram.metrics["released_from_peak_mb"])
+            inner_step_times.append(monitor.elapsed)
+            inner_step_peak_rss.append(monitor.metrics["peak_rss_mb"])
+            inner_step_peak_rss_increase.append(monitor.metrics["peak_rss_increase_mb"])
+            inner_step_retained_rss.append(monitor.metrics["retained_rss_mb"])
+            inner_step_released_from_peak.append(monitor.metrics["released_from_peak_mb"])
 
             logger.info(
                 "Memory | inner step: "
-                f"start={ram.metrics['start_rss_mb']:.2f} MB, "
-                f"peak={ram.metrics['peak_rss_mb']:.2f} MB, "
-                f"end={ram.metrics['end_rss_mb']:.2f} MB, "
-                f"peak increase={ram.metrics['peak_rss_increase_mb']:.2f} MB, "
-                f"retained={ram.metrics['retained_rss_mb']:.2f} MB, "
-                f"released={ram.metrics['released_from_peak_mb']:.2f} MB"
+                f"start={monitor.metrics['start_rss_mb']:.2f} MB, "
+                f"peak={monitor.metrics['peak_rss_mb']:.2f} MB, "
+                f"end={monitor.metrics['end_rss_mb']:.2f} MB, "
+                f"peak increase={monitor.metrics['peak_rss_increase_mb']:.2f} MB, "
+                f"retained={monitor.metrics['retained_rss_mb']:.2f} MB, "
+                f"released={monitor.metrics['released_from_peak_mb']:.2f} MB"
             )
 
             mlflow.log_metrics(
                 {
-                    "timing/inner_step_seconds": float(timer.elapsed),
-                    "resources/inner_step_start_rss_mb": ram.metrics["start_rss_mb"],
-                    "resources/inner_step_peak_rss_mb": ram.metrics["peak_rss_mb"],
-                    "resources/inner_step_end_rss_mb": ram.metrics["end_rss_mb"],
-                    "resources/inner_step_peak_rss_increase_mb": ram.metrics["peak_rss_increase_mb"],
-                    "resources/inner_step_retained_rss_mb": ram.metrics["retained_rss_mb"],
-                    "resources/inner_step_released_from_peak_mb": ram.metrics["released_from_peak_mb"],
+                    "timing/inner_step_seconds": float(monitor.elapsed),
+                    "resources/inner_step_start_rss_mb": monitor.metrics["start_rss_mb"],
+                    "resources/inner_step_peak_rss_mb": monitor.metrics["peak_rss_mb"],
+                    "resources/inner_step_end_rss_mb": monitor.metrics["end_rss_mb"],
+                    "resources/inner_step_peak_rss_increase_mb": monitor.metrics["peak_rss_increase_mb"],
+                    "resources/inner_step_retained_rss_mb": monitor.metrics["retained_rss_mb"],
+                    "resources/inner_step_released_from_peak_mb": monitor.metrics["released_from_peak_mb"],
                 },
                 step=outer_step,
             )
 
-            with RAM() as ram:
-                with RecordTime() as timer:
-                    agent_train_trajs = collect_trajectories(
-                        env=env,
-                        policy=policy,
-                        n=n_agent_trajs,
-                        deterministic=False,
-                        desc="agent train trajs",
-                        verbose=True,
-                    )
+            with ResourceMonitor() as monitor:
+                agent_train_trajs = collect_trajectories(
+                    env=env,
+                    policy=policy,
+                    n=n_agent_trajs,
+                    deterministic=False,
+                    desc="agent train trajs",
+                    verbose=True,
+                )
 
-            total_optimization_time += timer.elapsed
+            total_optimization_time += monitor.elapsed
 
-            trajectory_collection_times.append(timer.elapsed)
-            trajectory_collection_peak_rss.append(ram.metrics["peak_rss_mb"])
-            trajectory_collection_peak_rss_increase.append(ram.metrics["peak_rss_increase_mb"])
-            trajectory_collection_retained_rss.append(ram.metrics["retained_rss_mb"])
-            trajectory_collection_released_from_peak.append(ram.metrics["released_from_peak_mb"])
+            trajectory_collection_times.append(monitor.elapsed)
+            trajectory_collection_peak_rss.append(monitor.metrics["peak_rss_mb"])
+            trajectory_collection_peak_rss_increase.append(monitor.metrics["peak_rss_increase_mb"])
+            trajectory_collection_retained_rss.append(monitor.metrics["retained_rss_mb"])
+            trajectory_collection_released_from_peak.append(monitor.metrics["released_from_peak_mb"])
 
             logger.info(
                 "Memory | trajectory collection: "
-                f"start={ram.metrics['start_rss_mb']:.2f} MB, "
-                f"peak={ram.metrics['peak_rss_mb']:.2f} MB, "
-                f"end={ram.metrics['end_rss_mb']:.2f} MB, "
-                f"peak increase={ram.metrics['peak_rss_increase_mb']:.2f} MB, "
-                f"retained={ram.metrics['retained_rss_mb']:.2f} MB, "
-                f"released={ram.metrics['released_from_peak_mb']:.2f} MB"
+                f"start={monitor.metrics['start_rss_mb']:.2f} MB, "
+                f"peak={monitor.metrics['peak_rss_mb']:.2f} MB, "
+                f"end={monitor.metrics['end_rss_mb']:.2f} MB, "
+                f"peak increase={monitor.metrics['peak_rss_increase_mb']:.2f} MB, "
+                f"retained={monitor.metrics['retained_rss_mb']:.2f} MB, "
+                f"released={monitor.metrics['released_from_peak_mb']:.2f} MB"
             )
 
             mlflow.log_metrics(
                 {
-                    "timing/trajectory_collection_seconds": float(timer.elapsed),
-                    "resources/trajectory_collection_start_rss_mb": ram.metrics["start_rss_mb"],
-                    "resources/trajectory_collection_peak_rss_mb": ram.metrics["peak_rss_mb"],
-                    "resources/trajectory_collection_end_rss_mb": ram.metrics["end_rss_mb"],
-                    "resources/trajectory_collection_peak_rss_increase_mb": ram.metrics["peak_rss_increase_mb"],
-                    "resources/trajectory_collection_retained_rss_mb": ram.metrics["retained_rss_mb"],
-                    "resources/trajectory_collection_released_from_peak_mb": ram.metrics["released_from_peak_mb"],
+                    "timing/trajectory_collection_seconds": float(monitor.elapsed),
+                    "resources/trajectory_collection_start_rss_mb": monitor.metrics["start_rss_mb"],
+                    "resources/trajectory_collection_peak_rss_mb": monitor.metrics["peak_rss_mb"],
+                    "resources/trajectory_collection_end_rss_mb": monitor.metrics["end_rss_mb"],
+                    "resources/trajectory_collection_peak_rss_increase_mb": monitor.metrics["peak_rss_increase_mb"],
+                    "resources/trajectory_collection_retained_rss_mb": monitor.metrics["retained_rss_mb"],
+                    "resources/trajectory_collection_released_from_peak_mb": monitor.metrics["released_from_peak_mb"],
                 },
                 step=outer_step,
             )
@@ -463,11 +435,11 @@ def train_ml_irl(
             log_and_checkpoint(outer_step, agent_train_trajs)
 
             if outer_step < n_outer_steps:
-                with RecordTime() as timer:
+                with ResourceMonitor() as monitor:
                     outer_optimizer.step(expert_train_trajs, agent_train_trajs)
 
-                total_optimization_time += timer.elapsed
-                outer_step_times.append(timer.elapsed)
+                total_optimization_time += monitor.elapsed
+                outer_step_times.append(monitor.elapsed)
 
                 gradient_times.append(outer_optimizer.gradient_time)
 
@@ -507,7 +479,7 @@ def train_ml_irl(
                 )
 
     finally:
-        ram_metrics = ram_monitor.stop()
+        ram_metrics = training_monitor.stop()
 
         def summarize(values):
             if len(values) == 0:
