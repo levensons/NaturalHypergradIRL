@@ -8,7 +8,7 @@ import torch
 from src.algorithms.ml_irl import MLIRL
 from src.evaluation.metrics import inner_loss, learned_reward_stats, outer_loss, policy_nll, rank_corr
 from src.irl.builders import SUPPORTED_AGENTS, build_agent, build_arch
-from src.utils.checkpoint import save_checkpoint
+from src.utils.checkpoint import IRLCheckpoints
 from src.utils.data import load_trajectories
 from src.utils.resources import ResourceMonitor
 from src.utils.seeding import set_random_seed
@@ -200,9 +200,7 @@ def train_ml_irl(config: dict, env_builders: ModuleType, checkpoint_path: str | 
                 validate_every=int(inner_cfg["validate_every"]),
             )
 
-    best_checkpoint_path = Path(checkpoint_path)
-    best_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    best_l_outer = float("inf")
+    checkpoints = IRLCheckpoints(checkpoint_path)
 
     arch = build_arch(
         env=env,
@@ -261,8 +259,6 @@ def train_ml_irl(config: dict, env_builders: ModuleType, checkpoint_path: str | 
     gradient_released_from_peak = []
 
     def log_and_checkpoint(outer_step: int, agent_trajs) -> None:
-        nonlocal best_l_outer
-
         ram_metrics = training_monitor.snapshot()
 
         l_outer_value = float(outer_loss(policy, expert_valid_trajs, agent.gamma))
@@ -294,17 +290,14 @@ def train_ml_irl(config: dict, env_builders: ModuleType, checkpoint_path: str | 
         clipped_grad_norm = float(reward_stats["reward_grad_clipped"])
         lr_reward = float(outer_optimizer.lr)
 
-        if l_outer_value < best_l_outer:
-            best_l_outer = l_outer_value
-
-            save_checkpoint(
-                path=best_checkpoint_path,
-                policy=policy,
-                reward=reward,
-                arch=arch,
-                outer_step=outer_step,
-                best_l_outer=best_l_outer,
-            )
+        checkpoints.update(
+            policy=policy,
+            reward=reward,
+            arch=arch,
+            outer_step=outer_step,
+            outer_loss=l_outer_value,
+            policy_nll=policy_nll_value,
+        )
 
         if outer_step % log_every != 0:
             return

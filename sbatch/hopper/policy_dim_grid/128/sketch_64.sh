@@ -5,7 +5,7 @@
 #SBATCH --gpus=0
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=1
+#SBATCH --cpus-per-task=8
 #SBATCH --time=1-12:00:00
 #SBATCH --mail-user=nvsevriukov@edu.hse.ru
 #SBATCH --mail-type=END,FAIL

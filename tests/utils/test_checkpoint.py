@@ -1,7 +1,8 @@
+import pytest
 import torch
 import torch.nn as nn
 
-from src.utils.checkpoint import load_checkpoint, save_checkpoint
+from src.utils.checkpoint import IRLCheckpoints, load_checkpoint, save_checkpoint
 
 
 def test_checkpoint_round_trip(tmp_path):
@@ -65,3 +66,49 @@ def test_load_legacy_checkpoint_adds_default_arch(tmp_path):
         "reward_hidden": 64,
         "reward_gamma": 0.99,
     }
+
+
+def test_irl_checkpoints_track_independent_minima(tmp_path):
+    checkpoints = IRLCheckpoints(tmp_path / "irl.pt")
+    policy, reward = nn.Linear(1, 1), nn.Linear(1, 1)
+    for step, (loss, nll) in enumerate([(4., 5.), (1., 4.), (3., 2.), (1., 2.)]):
+        with torch.no_grad():
+            policy.bias.fill_(step)
+            reward.bias.fill_(-step)
+        checkpoints.update(policy=policy, reward=reward, arch={}, outer_step=step,
+                           outer_loss=loss, policy_nll=nll)
+
+    for name, step in {"best_outer_loss": 1, "best_policy_nll": 2, "last": 3, "irl": 1}.items():
+        saved = load_checkpoint(tmp_path / f"{name}.pt")
+        assert saved["outer_step"] == step
+        assert saved["policy_state_dict"]["bias"].item() == step
+        assert saved["reward_state_dict"]["bias"].item() == -step
+
+
+def test_interrupted_save_preserves_previous_checkpoint(tmp_path, monkeypatch):
+    path = tmp_path / "last.pt"
+    model = nn.Linear(1, 1)
+    save_checkpoint(path, model, model, {}, outer_step=1)
+
+    def interrupt_save(checkpoint, destination):
+        destination.write_bytes(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(torch, "save", interrupt_save)
+    with pytest.raises(KeyboardInterrupt):
+        save_checkpoint(path, model, model, {}, outer_step=2)
+
+    assert load_checkpoint(path)["outer_step"] == 1
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_named_grid_runs_have_separate_checkpoints(tmp_path):
+    model = nn.Linear(1, 1)
+    for step, name in enumerate(["64", "128"]):
+        checkpoints = IRLCheckpoints(tmp_path / f"{name}.pt")
+        checkpoints.update(policy=model, reward=model, arch={}, outer_step=step, outer_loss=1., policy_nll=2.)
+
+    for step, name in enumerate(["64", "128"]):
+        assert load_checkpoint(tmp_path / f"{name}.pt")["outer_step"] == step
+        for filename in ["last.pt", "best_outer_loss.pt", "best_policy_nll.pt"]:
+            assert load_checkpoint(tmp_path / name / filename)["outer_step"] == step
